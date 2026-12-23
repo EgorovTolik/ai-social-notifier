@@ -1,0 +1,40 @@
+{
+  "stateDir": "/tmp/tg-notifier-smoke-state",
+  "port": 18787,
+  "channels": {
+    "telegram": {
+      "enabled": true,
+      "chatId": -1001234567890,
+      "baseUrl": "http://127.0.0.1:19001",
+      "textLimit": 4096
+    },
+    "vk": {
+      "enabled": true,
+      "groupId": 12345,
+      "token": "test-vk-token",
+      "baseUrl": "http://127.0.0.1:19002/method/",
+      "textLimit": 4000,
+      "recipients": [
+        {
+          "id": -12345,
+          "label": "group"
+        },
+        {
+          "id": 60638058,
+          "label": "owner"
+        }
+      ]
+    }
+  },
+  "defaultChannels": [
+    "telegram",
+    "vk"
+  ],
+  "largeMessageAsFile": {
+    "enabled": true,
+    "thresholdChars": 8000
+  },
+  "wake": {
+    "default": "poll"
+  }
+}

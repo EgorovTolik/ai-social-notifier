@@ -1,0 +1,27 @@
+[Unit]
+Description=tg-notifier — MCP-мост агентских pi-сессий до мессенджеров (VK/TG)
+Documentation=file:///home/anatoliy/PiProjects/tg-notifier/packaging/INSTALL.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Путь к=node и путь к репозиторию заданы под владельца (anatoliy@eac-home).
+# При переносе — поправить ExecStart/WorkingDirectory или использовать PATH из юнита.
+Type=simple
+WorkingDirectory=%h/PiProjects/tg-notifier
+# Секреты (VK_GROUP_TOKEN и пр.) — ТОЛЬКО из env-файла 0600 вне репозитория:
+EnvironmentFile=%h/.config/tg-notifier/tg-notifier.env
+# PATH для wake-канала: pi-intercom живёт рядом с pi-node (иначе tg_status покажет
+# piIntercomAvailable=false — инцидент 23-12-2026 при первом systemd-запуске).
+Environment="PATH=%h/.local/share/pi-node/current/bin:/usr/local/bin:/usr/bin:/bin"
+ExecStart=%h/.local/share/pi-node/current/bin/node %h/PiProjects/tg-notifier/dist/index.js run
+Restart=on-failure
+RestartSec=3
+# Graceful shutdown (SIGTERM ≤5с обрабатывается демоном)
+KillSignal=SIGTERM
+TimeoutStopSec=8
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,27 @@
+{
+  "name": "tg-notifier",
+  "version": "0.1.0",
+  "description": "Universal MCP bridge: agents <-> messenger (Telegram/VK)",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "tg-notifier": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "check": "node dist/index.js check"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  }
+}

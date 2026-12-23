@@ -1,0 +1,6 @@
+node_modules/
+dist/
+*.log
+/flow-ai
+coverage/
+*.tsbuildinfo
