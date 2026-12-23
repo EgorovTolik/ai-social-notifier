@@ -70,7 +70,7 @@ export function createMcpServer(deps: ToolsDeps): McpServer {
     'tg_ask',
     {
       description:
-        'Задать вопрос пользователю через все настроенные каналы. Не блокирует: после вызова агент завершает ход — ответ придёт wake-каналом или через tg_check/tg_history.',
+        'Задать вопрос пользователю через все настроенные каналы. Не блокирует: после вызова агент завершает ход — ответ придёт wake-каналом или через tg_check/tg_history. Ack-first: получив входящий ответ, сначала короткий ack пользователю tg_send, затем работа.',
       inputSchema: {
         text: z.string().describe('Текст вопроса (непустой; допустим пустым только вместе с attachments[])'),
         session_to: z.string().describe('Идентификатор сессии-адресата'),
@@ -107,7 +107,7 @@ export function createMcpServer(deps: ToolsDeps): McpServer {
     'tg_check',
     {
       description:
-        'Inbox сессии: записи from:user/system из истории с прошлой проверки. Помечает прочитанным. Не блокирует.',
+        'Inbox сессии: записи from:user/system из истории с прошлой проверки. Помечает прочитанным. Не блокирует. Ack-first: при непустом inbox сначала короткий ack пользователю tg_send, затем обработка.',
       inputSchema: {
         session_to: z.string().optional().describe('Идентификатор сессии (по умолчанию "default")'),
       },

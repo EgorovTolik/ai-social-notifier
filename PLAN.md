@@ -224,6 +224,15 @@
   Daemon: fwd не закрывает ask (label-match/reply пропущены) и не двигает head цепочки;
   поля видны в `tg_check.inbox[]`. Тесты: vk-adapter.test.ts / telegram.test.ts /
   inbound.test.ts. См. DESIGN «Пересланные сообщения» и flow-ai/results-37.md.
+- ~~**Ack-first инструкция для агентов («сначала ответь пользователю»)**~~ —
+  **РЕАЛИЗОВАНО (task-38)**: wake-текст хвостает инструктаж «⚡ Инструктаж: первым делом
+  ответь пользователю через mcp tg_send…»; `tg_check` при непустом inbox — инструкция
+  «⚡ Перед обработкой…» отдельным text-блоком после payload (JSON content[0] парсибель);
+  SKILL.md раздел «Поведение агента при входящих» (ack → работа → итоговый отчёт,
+  mirror автоматом; ack — короткое сообщение, не отчёт); zod-описания tg_check/tg_ask —
+  полстроки про ack-first. Дедуп wake не нужен (wake по одному ask — один раз).
+  Тесты: test/inbound.test.ts + test/mcp-tools.test.ts. См. DESIGN «Взаимодействие с
+  агентом: ack-first» и flow-ai/results-38.md.
 - Архивация историй: >90 дней неактивности → `.tar.gz` в `history/archive/<YYYY-MM>/` +
   manifest; `tg_history` читает архив по требованию.
 - `tg_react`, `tg_reply_to`, редактирование сообщений, inline-threads API.

@@ -195,6 +195,10 @@ export function renderMediaLines(refs: MediaRef[]): string {
  * именно он триггерит read-receipt ack на канале источника. resolve(false) (wake
  * недоступен/ошибся — warn уже сделан sender'ом) и reject/throw → ack НЕ шлём.
  */
+/** Task-38: ack-first инструкция в конце wake-текста — агент сначала отвечает пользователю. */
+const WAKE_ACK_FIRST_INSTRUCTION =
+  '\n⚡ Инструктаж: первым делом ответь пользователю через mcp tg_send (1–2 строки: что получил и за что взялся; долгая работа — скажи, когда будет результат), затем приступай.';
+
 function fireUserWake(
   ctx: InboundContext,
   opts: { target: string; sessionKey: string; channel: string; text: string; askId?: string; onDelivered?: () => void },
@@ -202,9 +206,10 @@ function fireUserWake(
   const sender = ctx.deps.wake.send;
   if (!sender) return;
   const truncated = (opts.text ?? '').slice(0, 200);
+  // Task-38: в конец каждого wake — ack-first инструкция (wake по одному ask создаётся один раз — дедуп не нужен).
   const message = `tg-notifier: ответ пользователя (${opts.channel}) «${truncated}»${
     opts.askId ? ` [ask ${opts.askId}]` : ''
-  } — вызови mcp tg_check/tg_history(session_to=${opts.sessionKey})`;
+  } — вызови mcp tg_check/tg_history(session_to=${opts.sessionKey})${WAKE_ACK_FIRST_INSTRUCTION}`;
   try {
     void Promise.resolve(sender(opts.target, message))
       .then((res) => {

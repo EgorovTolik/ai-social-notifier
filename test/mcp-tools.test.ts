@@ -232,6 +232,28 @@ describe('tg_check / tg_history roundtrip', () => {
     expect(second.count).toBe(0);
   });
 
+  it('Task-38: tg_check при непустом inbox хвостает ack-first инструкцию; пустой inbox — без неё', async () => {
+    await handleTgSend(deps, { text: 'отчёт', session_to: 'agent-ack', task: 'задача ack-first' });
+    deps.history.write('задача-ack-first', 'inbound_ack_1', {
+      ts: Date.now(),
+      channel: 'telegram',
+      from: 'user',
+      text: 'живое входящее',
+      msgIds: [900],
+    });
+    const withInbox = await handleTgCheck(deps, { session_to: 'agent-ack' });
+    // payload остаётся парсибелым в content[0]; инструкция — отдельный блок после
+    expect(() => JSON.parse(withInbox.content[0]!.text)).not.toThrow();
+    const tail = withInbox.content[withInbox.content.length - 1]!.text;
+    expect(tail).toContain('⚡ Перед обработкой');
+    expect(tail).toContain('tg_send');
+    expect(withInbox.content).toHaveLength(2);
+    // пустой inbox → инструкция НЕ хвостается
+    const empty = await handleTgCheck(deps, { session_to: 'agent-ack' });
+    expect(empty.content).toHaveLength(1);
+    expect(empty.content[0]!.text).not.toContain('⚡ Перед обработкой');
+  });
+
   it('tg_history по ask_id возвращает entries', async () => {
     const askResult = parseJson(await handleTgAsk(deps, { text: 'вопрос', session_to: 'agent-5', task: 'задача история' }));
     const history = parseJson(await handleTgHistory(deps, { ask_id: askResult.askId }));

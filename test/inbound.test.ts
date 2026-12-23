@@ -101,6 +101,9 @@ describe('processInbound — VK button-label match (task-21 #2c)', () => {
     expect(wakeCalls[0].message).toContain('✅ Да, работает');
     expect(wakeCalls[0].message).toContain(`[ask ${ask.askId}]`);
     expect(wakeCalls[0].message).toContain('session_to=agent-1');
+    // Task-38: ack-first инструкция в конце wake-текста
+    expect(wakeCalls[0].message).toContain('⚡ Инструктаж');
+    expect(wakeCalls[0].message).toContain('tg_send');
   });
 
   it('negative: label не совпал → plain-inbox (ask остаётся pending, wake без [ask])', async () => {
@@ -111,6 +114,8 @@ describe('processInbound — VK button-label match (task-21 #2c)', () => {
     expect(wakeCalls).toHaveLength(1);
     expect(wakeCalls[0].message).not.toContain('[ask ');
     expect(wakeCalls[0].message).toContain('совсем другой текст');
+    // Task-38: инструкция и в wake после plain-inbox
+    expect(wakeCalls[0].message).toContain('⚡ Инструктаж');
   });
 
   it('negative: нет ПЕНДИНГОВЫХ кнопок на канале → inbox; закрытый ask с тем же label не матчится', async () => {

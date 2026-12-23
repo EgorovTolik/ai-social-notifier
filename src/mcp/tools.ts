@@ -765,13 +765,23 @@ export async function handleTgCheck(deps: ToolsDeps, args: TgCheckArgs): Promise
   // помечаем прочитанным даже при пустом inbox — иначе повторный опрос перечитывает всё
   tracker.set(sessionKey, now);
 
-  return okJson({
+  const result = okJson({
     session_to: sessionKey,
     inbox: entries,
     count: entries.length,
     ...(record ? {} : { note: 'сессия не зарегистрирована (нет task) — пустой inbox' }),
   });
+  // Task-38: ack-first — при непустом inbox хвостовая инструкция отдельным text-блоком
+  // после payload (JSON в content[0] остаётся парсибелым). Только tg_check: inbox = живые входящие.
+  if (entries.length > 0) {
+    result.content.push({ type: 'text', text: ACK_FIRST_INBOX_HINT });
+  }
+  return result;
 }
+
+/** Task-38: ack-first инструкция-хвост tg_check при непустом inbox (агент сначала отвечает пользователю). */
+export const ACK_FIRST_INBOX_HINT =
+  '⚡ Перед обработкой: сначала ответь пользователю через tg_send (1–2 строки: принял, что делаешь; долгая работа — скажи, когда будет результат), затем приступай.';
 
 // ------------------------------------------------------------- tg_history
 
