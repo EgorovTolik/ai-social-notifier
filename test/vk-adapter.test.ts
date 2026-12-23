@@ -739,3 +739,100 @@ describe('VkAdapter — task-27 recipients (per-call override + captureIds)', ()
     expect(captured).toEqual([{ peerId: '999', text: 'кандидат пишет' }]);
   });
 });
+
+describe('Task-37: forwarded messages (vk fwd_messages)', () => {
+  it('live-кейс 16975: fwd-only фото → ↪️-текст + media[] (макс. ширина) + forwarded/forwardFrom', async () => {
+    injectMessage({
+      id: 16975,
+      text: '',
+      attachments: [],
+      reply_id: undefined,
+      fwd_messages: [
+        { date: 1766540000, from_id: 555, text: 'Что тут', attachments: [mock.photoAttachment()] },
+      ],
+    });
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds).toHaveLength(1);
+    // Пустой верхний text + непустые fwd → текст = собранный ↪️-контент (не пустая строка)
+    expect(inbounds[0].text).toBe('↪️ Что тут');
+    expect(inbounds[0].media).toHaveLength(1);
+    expect(inbounds[0].media![0]!.kind).toBe('photo');
+    expect(String(inbounds[0].media![0]!.url)).toContain('photo_x.jpg'); // макс. ширина
+    expect(inbounds[0].forwarded).toBe(true);
+    expect(inbounds[0].forwardFrom).toBe(555);
+  });
+
+  it('гибрид «переслал с подписью»: свой text сохраняется; вложения top-level + fwd собраны', async () => {
+    injectMessage({
+      text: 'моя подпись',
+      attachments: [mock.photoAttachment()],
+      fwd_messages: [{ from_id: 5, text: '', attachments: [mock.photoAttachment()] }],
+    });
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds[0].text).toBe('моя подпись'); // верхний text не подменяется ↪️-контентом
+    expect(inbounds[0].media).toHaveLength(2); // разные photo id → оба вложения
+    expect(inbounds[0].forwarded).toBe(true);
+  });
+
+  it('dedupe: одно и то же фото (identical id) top-level и внутри fwd → одно вложение', async () => {
+    const samePhoto = mock.photoAttachment();
+    injectMessage({
+      text: '',
+      attachments: [samePhoto],
+      fwd_messages: [{ from_id: 5, text: 'то же фото', attachments: [samePhoto] }],
+    });
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds[0].media).toHaveLength(1);
+    expect(inbounds[0].text).toBe('↪️ то же фото');
+  });
+
+  it('несколько fwd_messages подряд → ↪️-строки через перевод строки', async () => {
+    injectMessage({
+      text: '',
+      attachments: [],
+      fwd_messages: [
+        { from_id: 1, text: 'первое' },
+        { from_id: 2, text: 'второе' },
+        { from_id: 3 }, // без текста — не добавляет строку
+      ],
+    });
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds[0].text).toBe('↪️ первое\n↪️ второе');
+    expect(inbounds[0].forwardFrom).toBe(1);
+  });
+
+  it('fwd с doc → media[] document (ownerId/docId) как у обычных входящих', async () => {
+    injectMessage({
+      text: '',
+      attachments: [],
+      fwd_messages: [{ from_id: 5, text: 'файл', attachments: [mock.docAttachment()] }],
+    });
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds[0].media).toHaveLength(1);
+    expect(inbounds[0].media![0]!.kind).toBe('document');
+    expect(inbounds[0].media![0]!.ownerId).toBe(mock.ownerId);
+    expect(typeof inbounds[0].media![0]!.docId).toBe('number');
+  });
+
+  it('payload внутри форварда → callbackData декодирован как обычно', async () => {
+    injectMessage({ text: 'клик', fwd_messages: [{ from_id: 5, payload: '{"a":"x","d":"y"}' }] });
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds[0].callbackData).toBe('a:x:y');
+    expect(inbounds[0].forwarded).toBe(true);
+  });
+
+  it('обычное сообщение без fwd_messages → forwarded не выставлен', async () => {
+    injectMessage();
+    const adapter = makeAdapter();
+    const inbounds = await adapter.updates();
+    expect(inbounds[0].forwarded).toBeUndefined();
+    expect(inbounds[0].forwardFrom).toBeUndefined();
+  });
+});
+

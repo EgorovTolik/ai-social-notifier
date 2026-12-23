@@ -260,3 +260,67 @@ describe('processInbound — intercom wake (task-21 #5/#6)', () => {
     expect(warns).toHaveLength(0);
   });
 });
+describe('processInbound — Task-37: пересланное сообщение (forwarded)', () => {
+  it('fwd с текстом == label кнопки → ask НЕ закрывается; history forwarded:true; head не двигается', async () => {
+    const ask = seedAsk();
+    await processInbound(makeCtx(), {
+      channel: 'vk',
+      chatId: '60638058',
+      msgId: 130,
+      text: '✅ Да, работает',
+      forwarded: true,
+      forwardFrom: 555,
+    });
+    // label-матч fwd игнорирует — ask остаётся pending
+    expect(deps.asks.get(ask.askId).state).toBe('pending');
+    // head reply-цепочки fwd не двигает
+    expect(deps.chain.current('agent-1', 'vk')).toBe(50);
+    // history user-запись несёт маркер (tg_check.inbox[] рендерит те же поля)
+    const entries = deps.history.readSession(taskSlug('задача'));
+    const userEntry = entries.find((e) => e.from === 'user');
+    expect(userEntry?.forwarded).toBe(true);
+    expect(userEntry?.forwardFrom).toBe(555);
+    expect(wakeCalls.at(-1)?.message).not.toContain('[ask ');
+  });
+
+  it('fwd с replyToMsgId на ask → тоже plain-inbox (пересланное — не ответ на ask)', async () => {
+    const ask = seedAsk();
+    await processInbound(makeCtx(), {
+      channel: 'vk',
+      chatId: '60638058',
+      msgId: 131,
+      text: '↪️ чужое сообщение',
+      replyToMsgId: 50, // id публикации ask'а
+      forwarded: true,
+    });
+    expect(deps.asks.get(ask.askId).state).toBe('pending');
+    expect(wakeCalls.at(-1)?.message).not.toContain(`[ask ${ask.askId}]`);
+    const entries = deps.history.readSession(taskSlug('задача'));
+    const userEntry = entries.find((e) => e.msgIds?.includes(131));
+    expect(userEntry?.forwarded).toBe(true);
+  });
+
+  it('fwd с payload/callbackData обрабатывается как обычно (payload в форварде — редкий случай)', async () => {
+    const ask = seedAsk();
+    await processInbound(makeCtx(), {
+      channel: 'vk',
+      chatId: '60638058',
+      msgId: 'evt-77',
+      eventId: 'evt-77',
+      callbackData: `a:${ask.askId}:yes`,
+      forwarded: true,
+    });
+    expect(deps.asks.get(ask.askId).state).toBe('answered');
+    expect(wakeCalls.some((w) => w.message.includes(`[ask ${ask.askId}]`))).toBe(true);
+  });
+
+  it('обычное сообщение без fwd → history-запись без полей forwarded/forwardFrom', async () => {
+    deps.sessions.register('agent-fwd0', 'задача', 1000);
+    deps.chain.nextHead('agent-fwd0', 'vk', 5);
+    await processInbound(makeCtx(), { channel: 'vk', chatId: '1', msgId: 140, text: 'привет' });
+    const entries = deps.history.readSession(taskSlug('задача'));
+    const userEntry = entries.find((e) => e.from === 'user' && e.text === 'привет');
+    expect(userEntry?.forwarded).toBeUndefined();
+    expect(userEntry?.forwardFrom).toBeUndefined();
+  });
+});

@@ -32,6 +32,10 @@ export interface HistoryEntry {
   recipient?: string | number;
   /** Task-33: входящие медиа user-записи (readers терпят отсутствие поля). */
   media?: MediaRef[];
+  /** Task-37: user-запись — сообщение было переслано (fwd). */
+  forwarded?: boolean;
+  /** Task-37: от кого переслано (id либо имя anonymous-форварда). */
+  forwardFrom?: string | number;
 }
 
 /**

@@ -216,6 +216,14 @@
   доставка владельцу живьём — flow-ai/results-35.md;
   (3) по результатам — планирование и реализация (вердикт feasible/нет по каждому
   направлению в flow-ai/results-31-media.md).
+- ~~**Пересланные сообщения (fwd)**~~ — **РЕАЛИЗОВАНО (task-37, live-инцидент id 16975)**:
+  VK `fwd_messages` → ↪️-текст на каждый форвард + вложения форвардов в `media[]`
+  (dedupe по attachment id, гибрид «переслал с подписью», payload внутри форварда
+  декодируется); TG `forward_origin`/`forward_from`/`forward_sender_name` → маркер
+  `forwarded`/`forwardFrom` отдельными полями Inbound/history (текст не меняется).
+  Daemon: fwd не закрывает ask (label-match/reply пропущены) и не двигает head цепочки;
+  поля видны в `tg_check.inbox[]`. Тесты: vk-adapter.test.ts / telegram.test.ts /
+  inbound.test.ts. См. DESIGN «Пересланные сообщения» и flow-ai/results-37.md.
 - Архивация историй: >90 дней неактивности → `.tar.gz` в `history/archive/<YYYY-MM>/` +
   manifest; `tg_history` читает архив по требованию.
 - `tg_react`, `tg_reply_to`, редактирование сообщений, inline-threads API.

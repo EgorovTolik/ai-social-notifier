@@ -574,3 +574,78 @@ describe('TelegramAdapter — task-27 recipients (per-call override + captureIds
     expect(captured).toHaveLength(0);
   });
 });
+
+describe('Task-37 — forward-детект (forward_origin / forward_from / forward_sender_name)', () => {
+  it('forward_origin → forwarded:true; текст сохранён как есть (БЕЗ ↪️-префикса)', async () => {
+    await post('/_inject', {
+      update: {
+        update_id: 7201,
+        message: {
+          message_id: 80,
+          chat: { id: CHAT },
+          from: { id: 777, first_name: 'User' },
+          text: 'пересланный текст',
+          photo: [{ file_id: 'fwd_photo', file_unique_id: 'fp1' }],
+          forward_origin: { type: 'chat', date: 1766540000 },
+        },
+      },
+    });
+    const adapter = makeAdapter();
+    const inbound = await adapter.updates();
+    expect(inbound).toHaveLength(1);
+    expect(inbound[0].forwarded).toBe(true);
+    // Контент форварда уже в usual полях — не трогаем; маркер отдельным полем
+    expect(inbound[0].text).toBe('пересланный текст');
+    expect(inbound[0].media).toHaveLength(1);
+    expect(inbound[0].media![0]).toMatchObject({ kind: 'photo', fileId: 'fwd_photo' });
+  });
+
+  it('forward_from.id → forwardFrom = id', async () => {
+    await post('/_inject', {
+      update: {
+        update_id: 7202,
+        message: {
+          message_id: 81,
+          chat: { id: CHAT },
+          text: 'вот так',
+          forward_from: { id: 4242, first_name: 'Peer' },
+        },
+      },
+    });
+    const adapter = makeAdapter();
+    const inbound = await adapter.updates();
+    expect(inbound[0].forwarded).toBe(true);
+    expect(inbound[0].forwardFrom).toBe(4242);
+    expect(inbound[0].text).toBe('вот так');
+  });
+
+  it('anonymous: forward_sender_name → forwardFrom = имя (текст не меняется)', async () => {
+    await post('/_inject', {
+      update: {
+        update_id: 7203,
+        message: {
+          message_id: 82,
+          chat: { id: CHAT },
+          text: 'анонимный форвард',
+          forward_sender_name: 'Анонимус',
+          forward_origin: { type: 'channel', date: 1 },
+        },
+      },
+    });
+    const adapter = makeAdapter();
+    const inbound = await adapter.updates();
+    expect(inbound[0].forwarded).toBe(true);
+    expect(inbound[0].forwardFrom).toBe('Анонимус');
+  });
+
+  it('обычное сообщение → поля forwarded/forwardFrom отсутствуют', async () => {
+    await post('/_inject', {
+      update: { update_id: 7204, message: { message_id: 83, chat: { id: CHAT }, text: 'просто текст' } },
+    });
+    const adapter = makeAdapter();
+    const inbound = await adapter.updates();
+    expect(inbound[0].forwarded).toBeUndefined();
+    expect(inbound[0].forwardFrom).toBeUndefined();
+    expect(inbound[0].text).toBe('просто текст');
+  });
+});

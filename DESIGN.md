@@ -319,6 +319,29 @@ Label-match (fallback) остался для апдейтов БЕЗ payload. Li
 - Операции канала — optional-методы адаптера (`getFileRef/downloadFile` у TG,
   `resolveDocUrl` у VK); демоновские юниты подсовывают стабы через deps.adapters.
 
+### Пересланные сообщения (task-37)
+
+Live-инцидент: owner переслал боту сообщества сообщение с фото — VK прислал `message_new`
+с пустым верхним `text`/`attachments`, но контентом в `fwd_messages[]`; адаптер читал
+только верхние поля → в inbox ушла пустая строка, медиа потеряно.
+
+- **VK** (`fwd_messages`): если верхний text пуст/пробелен и есть fwd с текстом — текст
+  собирается как `↪️ <text>` на каждый форвард (перевод строки между несколькими; ↪️ и есть
+  маркер — общий префикс не нужен, human-имя от `from_id` требовало бы users.getById —
+  лишний вызов). Вложения: гибрид «переслал с подписью» — свои верхнеуровневые
+  attachments + `fwd_messages[].attachments` через тот же конвейер
+  mapInboundAttachments/MediaStore, dedupe по attachment id (type+owner_id+id).
+  Payload может приходить внутри форварда — декодируется тем же decodeButtonPayload.
+- **TG** (`forward_origin.type` / `forward_from` / `forward_sender_name`): контент
+  форварда уже в usual полях сообщения (text/photo/document) — не трогаем; маркер —
+  отдельным полем `Inbound.forwarded?: true` (+ `forwardFrom?: id|имя`), БЕЗ ↪️-префикса
+  в тексте (зеркало/цепочки не меняются; у TG текст есть всегда).
+- **Daemon**: `forwarded`/`forwardFrom` пробрасываются в history-запись user-сообщений
+  (и следом видны в `tg_check.inbox[]`). Ask label-match и head reply-цепочки fwd НЕ
+  учитывают (пересланное — не ответ на ask); callbackData-ветка (payload в форварде)
+  обрабатывается как обычно. MEDIA: скачивание форвард-вложений — обычный MediaStore
+  (dedupe by url/id как раньше).
+
 ## Skill (в репозитории)
 
 `skills/tg-notifier/SKILL.md`: когда отчёт vs вопрос; как узнать сессию; **протокол

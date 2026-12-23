@@ -682,17 +682,60 @@ export class VkAdapter implements ChannelAdapter {
     // Task-23: payload клика по text-кнопке → callbackData во внутреннем формате `a:<askId>:<data>`.
     // Невалидный payload молча игнорируется (кнопка могла быть чужой) — апдейт уходит дальше
     // как обычное сообщение, daemon откатится на label-матч.
-    const callbackData = this.decodeButtonPayload(msg.payload);
-    // Task-33: attachments[] → Inbound.media[] (photo/doc; прочие типы — warn+пропуск).
-    const media = this.mapInboundAttachments(msg.attachments);
+    let callbackData = this.decodeButtonPayload(msg.payload);
+    // Task-37: fwd_messages — пересланные сообщения. Верхний text/attachments могут быть
+    // пустыми (live-инцидент: message_new id 16975 — text:"", attachments:[], контент в
+    // fwd_messages[].text/attachments). Payload тоже может приходить внутри форварда —
+    // если верхний payload не декодировался, пробуем payload'ы fwd (обычная обработка).
+    const fwdMessages: Array<Record<string, any>> = Array.isArray(msg.fwd_messages)
+      ? (msg.fwd_messages as Array<Record<string, any>>).filter((f) => f !== null && typeof f === 'object')
+      : [];
+    const hasFwd = fwdMessages.length > 0;
+    if (callbackData === null && hasFwd) {
+      for (const f of fwdMessages) {
+        const cd = this.decodeButtonPayload(f?.payload);
+        if (cd !== null) {
+          callbackData = cd;
+          break;
+        }
+      }
+    }
+    // Task-33 / Task-37: attachments[] → Inbound.media[] (photo/doc; прочие типы — warn+пропуск).
+    // Гибрид «переслал с подписью»: свои верхнеуровневые вложения + вложения форвардов,
+    // dedupe по attachment id (общий seen-set: owner мог переслать своё же фото — id идентичен).
+    const seenAttIds = new Set<string>();
+    const media = this.mapInboundAttachments(msg.attachments, seenAttIds);
+    for (const f of fwdMessages) {
+      media.push(...this.mapInboundAttachments(f?.attachments, seenAttIds));
+    }
+    // Task-37: текст. Пустой/пробельный верхний text + непустые fwd → собранный ↪️-контент
+    // (↪️ на каждый fwd с текстом; перевод строки между несколькими). Иначе текст как есть.
+    let text = typeof msg.text === 'string' ? msg.text : undefined;
+    if (hasFwd && (text === undefined || text.trim() === '')) {
+      const fwdLines: string[] = [];
+      for (const f of fwdMessages) {
+        const t = typeof f?.text === 'string' ? f.text : '';
+        if (t !== '') fwdLines.push(`↪️ ${t}`);
+      }
+      if (fwdLines.length > 0) text = fwdLines.join('\n');
+    }
+    // Task-37: от кого переслано — from_id первого форварда (human-вид требовал бы
+    // users.getById — лишний вызов; используем id как есть).
+    const firstFromId = fwdMessages.find((f) => f?.from_id !== undefined && f?.from_id !== null)?.from_id;
     return {
       channel: 'vk',
       chatId: String(peerId),
       msgId: rawId,
       replyToMsgId: msg.reply_id !== undefined ? String(msg.reply_id) : undefined,
-      text: typeof msg.text === 'string' ? msg.text : undefined,
+      text,
       ...(media.length > 0 ? { media } : {}),
       ...(callbackData !== null ? { callbackData } : {}),
+      ...(hasFwd
+        ? {
+            forwarded: true,
+            ...(firstFromId !== undefined ? { forwardFrom: firstFromId as string | number } : {}),
+          }
+        : {}),
     };
   }
 
@@ -701,13 +744,27 @@ export class VkAdapter implements ChannelAdapter {
    * photo — sizes[].url прямые CDN-ссылки, берём максимум по ширине (w/x/y);
    * doc — ссылка (ownerId, docId) + title/ext/size; прочие типы (audio/video/link…)
    * — пропуск с warn «media kind X: пока не поддерживается» (1 строка на тип за апдейт).
+   *
+   * Task-37: опциональный seenIds — dedupe по attachment id (type + owner_id + id): вызывается
+   * один раз на апдейт с общим set'ом для своих attachments и всех fwd_messages[].attachments.
    */
-  private mapInboundAttachments(attachments: unknown): InboundMedia[] {
+  private mapInboundAttachments(attachments: unknown, seenIds?: Set<string>): InboundMedia[] {
     if (!Array.isArray(attachments)) return [];
     const out: InboundMedia[] = [];
     const warnedKinds = new Set<string>();
     for (const att of attachments as Array<Record<string, any>>) {
       const type = typeof att?.type === 'string' ? att.type : undefined;
+      // Task-37: dedupe attachment'ов по id (одно и то же фото/док в top-level и внутри форварда
+      // или два одинаковых форварда — кладём один раз; ключ строится до ветвления по типу).
+      if (seenIds !== undefined) {
+        const inner = att?.photo ?? att?.doc;
+        // без id дедуп не делаем (иначе безымянные вложения ложно склеятся)
+        if (inner !== undefined && inner?.id !== undefined) {
+          const key = `${String(type ?? '')}:${String(inner?.owner_id ?? '')}:${String(inner.id)}`;
+          if (seenIds.has(key)) continue;
+          seenIds.add(key);
+        }
+      }
       if (type === 'photo') {
         const sizes = Array.isArray(att.photo?.sizes) ? att.photo.sizes : [];
         // максимальная доступная ширина: prefer w, затем x/y/z

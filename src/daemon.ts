@@ -339,8 +339,22 @@ async function hideTgAskButtons(ctx: InboundContext, ask: AskRecord): Promise<vo
 }
 
 /**
+ * Task-37: маркер «переслано» в history-записи (и, следом, в tg_check.inbox[]).
+ * Прямые user-записи в processInbound (обе ветки: ответ на ask и plain-inbox).
+ */
+function forwardFields(inbound: Inbound): Pick<HistoryEntry, 'forwarded' | 'forwardFrom'> {
+  return inbound.forwarded === true
+    ? { forwarded: true, ...(inbound.forwardFrom !== undefined ? { forwardFrom: inbound.forwardFrom } : {}) }
+    : {};
+}
+
+/**
  * Оркестрация входящего (экспортировано для юнит-тестов task-21): callbackData → replyTo →
  * VK button-label match → plain-inbox. После закрытия ask'а или записи plain-inbox — wake.
+ *
+ * Task-37: пересланное сообщение (Inbound.forwarded) НЕ считается ответом на ask —
+ * label-match и reply-матчинг его пропускают; head reply-цепочки fwd тоже не двигает.
+ * Callback-ветка (payload внутри форварда — редкий случай) обрабатывается как обычно.
  */
 export async function processInbound(ctx: InboundContext, inbound: Inbound): Promise<void> {
   const { deps } = ctx;
@@ -361,7 +375,8 @@ export async function processInbound(ctx: InboundContext, inbound: Inbound): Pro
       fireTgAck(ctx, inbound);
     }
   }
-  if (answerAskId === undefined && inbound.replyToMsgId !== undefined) {
+  // Task-37: пересланное — не ответ на ask (reply-матчинг пропускаем).
+  if (answerAskId === undefined && inbound.replyToMsgId !== undefined && inbound.forwarded !== true) {
     const ask = asks.findByMsgId(inbound.replyToMsgId);
     if (ask) {
       answerAskId = ask.askId;
@@ -372,7 +387,14 @@ export async function processInbound(ctx: InboundContext, inbound: Inbound): Pro
   // кнопке ask'а на этом канале (sessionOk: у сессии есть цепочка этого канала).
   // R16#5: label-матч сужён до канала vk — в TG реальный клик = callbackData (inline-кнопка),
   // а ручной ввод текста, случайно равного label, не должен закрывать ask.
-  if (answerAskId === undefined && channel === 'vk' && inbound.text !== undefined && inbound.text.trim() !== '') {
+  // Task-37: fwd-сообщение с ↪️-текстом (случайно равным label) тоже не закрывает ask.
+  if (
+    answerAskId === undefined &&
+    channel === 'vk' &&
+    inbound.forwarded !== true &&
+    inbound.text !== undefined &&
+    inbound.text.trim() !== ''
+  ) {
     const match = asks.findByButtonLabel(channel, inbound.text, {
       // Task-27: цепочка может храниться тройным ключом (session|channel|recipient).
       sessionOk: (sk) => chain.has(sk, channel),
@@ -428,6 +450,8 @@ export async function processInbound(ctx: InboundContext, inbound: Inbound): Pro
         ...(mirrored.length > 0 ? { mirrored } : {}),
         // Task-33: media user-записи (readers терпят отсутствие поля).
         ...(mediaRefs !== undefined ? { media: mediaRefs } : {}),
+        // Task-37: маркер «переслано» (виден и в tg_check.inbox[] — те же поля).
+        ...forwardFields(inbound),
       });
 
       // первый ответ закрывает ask (late-ответы — просто inbox)
@@ -506,12 +530,15 @@ export async function processInbound(ctx: InboundContext, inbound: Inbound): Pro
     ...(inbound.eventId !== undefined ? { eventIds: [inbound.eventId] } : { msgIds: [inbound.msgId] }),
     // Task-33: media user-записи (readers терпят отсутствие поля).
     ...(mediaRefs !== undefined ? { media: mediaRefs } : {}),
+    // Task-37: маркер «переслано» (виден и в tg_check.inbox[] — те же поля).
+    ...forwardFields(inbound),
   });
   // R16#2: message_event не двигает head цепочки (event_id ≠ id сообщения; см. выше).
   // Task-27: head берётся из тройного ключа-кандидата (best.recipient); legacy-ключ — 2-сегментный.
   // Task-28 #3: fallback на ib.chatId УБРАН — reply/plain от peer вне recipients[] больше не
   // создаёт осиротевший троичный ключ; best.recipient уже взят из ключа самой цепочки.
-  if (inbound.eventId === undefined) {
+  // Task-37: пересланное сообщение head цепочки тоже не двигает (fwd — не ответ на ask).
+  if (inbound.eventId === undefined && inbound.forwarded !== true) {
     chain.nextHead(best.sessionKey, channel, inbound.msgId, best.recipient);
   }
 

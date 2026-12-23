@@ -161,6 +161,11 @@ interface RawMessageUpdate {
     animation?: RawTgFile & { file_name?: string; mime_type?: string };
     sticker?: RawTgFile;
     audio?: RawTgFile & { file_name?: string; mime_type?: string };
+    // Task-37: детект форварда. Контент форварда уже в usual полях сообщения
+    // (text/photo/document/…) — не трогаем; маркер идёт отдельным полем Inbound.
+    forward_origin?: { type: string; date?: number; sender_user?: { user_id?: number }; [k: string]: unknown };
+    forward_from?: { id: number; first_name?: string; username?: string };
+    forward_sender_name?: string;
   };
   callback_query?: {
     id: string;
@@ -686,6 +691,15 @@ export class TelegramAdapter implements ChannelAdapter {
       const from = u.message.from;
       // Task-33: медиа из message.* → Inbound.media[] (text+caption сосуществуют — текстовый путь не ломаем).
       const media = this.mapInboundMedia(u.message);
+      // Task-37: маркер форварда ОТДЕЛЬНЫМ полем (зеркало/цепочки не меняются): у TG текст
+      // есть всегда (даже у фото-форвардов), поэтому ↪️-префикс в текст НЕ добавляем
+      // (в отличие от VK, где ↪️ остаётся в тексте — иначе контент fwd теряется).
+      const isForward =
+        u.message.forward_origin !== undefined ||
+        u.message.forward_from !== undefined ||
+        u.message.forward_sender_name !== undefined;
+      const forwardFrom =
+        u.message.forward_from?.id ?? u.message.forward_sender_name;
       return {
         channel: this.name,
         chatId,
@@ -694,6 +708,12 @@ export class TelegramAdapter implements ChannelAdapter {
         ...(u.message.text !== undefined ? { text: u.message.text } : {}),
         ...(media.length > 0 ? { media } : {}),
         ...(from ? { author: from.username ?? from.first_name ?? String(from.id) } : {}),
+        ...(isForward
+          ? {
+              forwarded: true,
+              ...(forwardFrom !== undefined ? { forwardFrom } : {}),
+            }
+          : {}),
       };
     }
     if (u.callback_query !== undefined) {

@@ -258,6 +258,12 @@ Skill-инструкция находится в `skills/tg-notifier/SKILL.md` �
 - **VK**: photo — прямые CDN-ссылки `sizes[].url` (макс. ширина); doc — `docs.getById`
   (live-зонд community-токена: метод доступен; если URL не получен — meta-only + warn).
   Прочие типы (audio/video/link…) — пока не поддерживаются (warn, пропуск).
+- **Пересланные сообщения поддерживаются (↪️, task-37)**: VK `fwd_messages` — текст
+  собирается как `↪️ <text>` на каждый форвард (+ вложения форвардов идут в `media[]`,
+  dedupe по attachment id, гибрид «переслал с подписью» поддержан); TG
+  (`forward_origin`/`forward_from`/`forward_sender_name`) — маркер отдельным полем
+  `forwarded`/`forwardFrom` в Inbound и history-записи (текст не меняется). Пересланное
+  сообщение не закрывает ask и не двигает head reply-цепочки.
 - **History/tg_check**: user-запись получает поле `media[]` (`kind, localPath?, mime?,
   sizeBytes?, caption?, sourceFileId`); `tg_check` рендерит media-строки
   (`📎 <kind> → <localPath> — <caption>`) — агент читает файл с ФС сам.

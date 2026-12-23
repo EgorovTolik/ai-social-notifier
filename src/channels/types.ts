@@ -79,6 +79,11 @@ export interface Inbound {
   peerId?: string | number;
   /** Task-30: id callback_query (TG inline-кнопка) — для answerCallbackQuery (гашение спиннера). */
   callbackQueryId?: string;
+  /** Task-37: сообщение переслано (VK fwd_messages / TG forward_origin|forward_from|
+   *  forward_sender_name). Daemon не учитывает fwd в ask label-match/head-логике. */
+  forwarded?: boolean;
+  /** Task-37: от кого переслано (VK from_id / TG forward_from.id либо forward_sender_name). */
+  forwardFrom?: string | number;
 }
 
 export interface ChannelCapabilities {
