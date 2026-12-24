@@ -822,10 +822,22 @@ export async function startDaemon(opts: DaemonOptions = {}): Promise<DaemonHandl
     }
   });
 
-  await new Promise<void>((resolve, reject) => {
-    httpServer.once('error', reject);
-    httpServer.listen(effectivePort, '127.0.0.1', () => resolve());
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(effectivePort, '127.0.0.1', () => resolve());
+    });
+  } catch (err) {
+    // Порт занят: гасим уже запущенные poll-адаптеры, иначе второй экземпляр
+    // briefly поллит getUpdates/long-poll и конфликтует с первым (TG 409).
+    pollState.stopped = true;
+    for (const adapter of adapters.values()) adapter.stop?.();
+    await Promise.race([
+      pollPromise.catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, CLOSE_POLL_GRACE_MS).unref?.()),
+    ]);
+    throw err;
+  }
   const address = httpServer.address();
   const port = typeof address === 'object' && address !== null ? address.port : effectivePort;
 
