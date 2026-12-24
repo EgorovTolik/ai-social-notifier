@@ -1,8 +1,8 @@
-// Task-36: per-request fetch таймауты poll-лупов + heartbeat наблюдаемости.
-// Live-инцидент 23-12-2026: зависший a_check/getUpdates fetch блокировал pollLoop намертво.
-// Здесь: (1) VK mock «висит до signal abort» → апдейты идут после таймаута; (2) unit что
-// signalcomposed (stop() + per-request timeout); (3) TG getUpdates-hang через реальный HTTP-сервер;
-// (4) heartbeat/stall-детекция createPollHeartbeat (укороченный интервал).
+// Task-36/Task-41: poll-лупы + heartbeat наблюдаемости.
+// Live-инцидент 23-12: зависший a_check/getUpdates fetch блокировал pollLoop намертво.
+// Task-41: VK-поллинг внутри vk-io (drain буфера) — юниты a_check-таймаута заменены на drain/stop-семантику.
+// Здесь: (1) VK updates() не блокируется при мёртвом API + stop()-semantics;
+// (2) TG getUpdates-hang через реальный HTTP-сервер; (3) heartbeat/stall-детекция createPollHeartbeat.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -12,117 +12,39 @@ import { VkAdapter } from '../src/channels/vk.js';
 import { TelegramAdapter } from '../src/channels/telegram.js';
 import { createPollHeartbeat } from '../src/daemon.js';
 
-function jsonResponse(obj: unknown): Response {
-  return new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json' } });
-}
-
-/** Мок «never-resolving promise до signal abort»: reject по abort-событию composed-сигнала. */
-function hangTillAbort(signal: AbortSignal | undefined): Promise<Response> {
-  return new Promise<Response>((_resolve, reject) => {
-    if (signal === undefined) {
-      reject(new Error('mock: fetch без signal — таймаут непроверяем'));
-      return;
+describe('VK updates(): task-41 — drain буфера vk-io (поллинг внутри SDK)', () => {
+  it('недоступный API (порт закрыт) → updates() не блокируется: warn + пустой батч', async () => {
+    const warns: string[] = [];
+    const adapter = new VkAdapter({
+      groupId: 12345,
+      token: 'tok',
+      baseUrl: 'http://127.0.0.1:9/method/', // discard-порт: getLongPollServer реджектит мгновенно
+      backoffBaseMs: 1,
+      sleep: async () => {},
+      warn: (l) => warns.push(l),
+      log: () => {},
+    });
+    try {
+      // grace-окно drain'а (400мс) проходит, поллинг не стартовал → [].
+      const batch = await adapter.updates();
+      expect(batch).toEqual([]);
+      expect(warns.some((w) => w.includes('updates polling не стартовала'))).toBe(true);
+    } finally {
+      adapter.stop();
     }
-    const onAbort = (): void => reject(signal.reason ?? new Error('aborted'));
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
-const VK_UPDATE_MSG = {
-  type: 'message_new',
-  object: { message: { id: 777, peer_id: 12345, text: 'после таймаута' } },
-};
-
-describe('VK updates(): per-request timeout a_check fetch', () => {
-  it('зависший a_check → timeout-warn с пометкой «timeout» → апдейты идут после таймаута', async () => {
-    const warns: string[] = [];
-    let checkCalls = 0;
-    const adapter = new VkAdapter({
-      groupId: 12345,
-      token: 'tok',
-      pollWaitSec: 0, // wait long-poll key укорочен → таймаут = margin
-      pollFetchMarginMs: 30,
-      backoffBaseMs: 1,
-      backoffCapMs: 5,
-      sleep: async () => {},
-      warn: (l) => warns.push(l),
-      fetchImpl: (async (url: URL | RequestInfo, init?: RequestInit) => {
-        const u = String(url);
-        if (u.includes('getLongPollServer')) {
-          return jsonResponse({ server: 'http://127.0.0.1/poll', key: 'k', ts: 1 });
-        }
-        checkCalls += 1;
-        if (checkCalls === 1) return hangTillAbort(init?.signal); // первый цикл виснет до abort
-        return jsonResponse({ updates: [VK_UPDATE_MSG], ts: 2 });
-      }) as typeof fetch,
-    });
-
-    const batch = await adapter.updates();
-    expect(batch).toHaveLength(1);
-    expect(batch[0]?.msgId).toBe(777);
-    expect(checkCalls).toBe(2);
-    const timeoutWarns = warns.filter((w) => w.includes('timeout'));
-    expect(timeoutWarns.length).toBeGreaterThanOrEqual(1);
-    expect(timeoutWarns[0]).toMatch(/retry через \d+ms/);
-  });
-
-  it('все циклы висят → бюджет исчерпан, warn помечен «timeout», фатальная ошибка', async () => {
-    const warns: string[] = [];
-    let checkCalls = 0;
-    const adapter = new VkAdapter({
-      groupId: 12345,
-      token: 'tok',
-      pollWaitSec: 0,
-      pollFetchMarginMs: 20,
-      backoffBaseMs: 1,
-      backoffCapMs: 5,
-      sleep: async () => {},
-      warn: (l) => warns.push(l),
-      fetchImpl: (async (url: URL | RequestInfo, init?: RequestInit) => {
-        if (String(url).includes('getLongPollServer')) {
-          return jsonResponse({ server: 'http://127.0.0.1/poll', key: 'k', ts: 1 });
-        }
-        checkCalls += 1;
-        return hangTillAbort(init?.signal);
-      }) as typeof fetch,
-    });
-
-    await expect(adapter.updates()).rejects.toThrow(/long-poll failed after retries/);
-    // MAX_POLL_ITERATIONS=5: аtttempt'ы 1..4 делают timeout-warn, 5-й — фатальный throw.
-    expect(checkCalls).toBe(5);
-    expect(warns.filter((w) => w.includes('timeout')).length).toBe(4);
   }, 10_000);
 
-  it('unit: signal composed — stop() прерывает in-flight a_check fetch (shutdown как раньше)', async () => {
-    let captured: AbortSignal | undefined;
+  it('stop() до старта поллинга → updates() отдаёт пустой батч без сети (graceful shutdown)', async () => {
     const adapter = new VkAdapter({
       groupId: 12345,
       token: 'tok',
-      pollWaitSec: 3600, // таймаут заведомо не сработает — проверяем ТОЛЬКО stop-композицию
-      backoffBaseMs: 1,
-      sleep: async () => {},
+      baseUrl: 'http://127.0.0.1:9/method/',
       warn: () => {},
-      fetchImpl: (async (url: URL | RequestInfo, init?: RequestInit) => {
-        if (String(url).includes('getLongPollServer')) {
-          return jsonResponse({ server: 'http://127.0.0.1/poll', key: 'k', ts: 1 });
-        }
-        //捕获 ТОЛЬКО composed-сигнал a_check-fetch (у vkFormPost свой api-timeout signal)
-        captured = init?.signal as AbortSignal | undefined;
-        return hangTillAbort(captured);
-      }) as typeof fetch,
+      log: () => {},
     });
-
-    const pending = adapter.updates();
-    // ждём пока mock поймает сигнал (несколько микро/макро-тиков)
-    for (let i = 0; i < 50 && captured === undefined; i++) await new Promise((r) => setTimeout(r, 2));
-    expect(captured).toBeInstanceOf(AbortSignal);
-    expect(captured!.aborted).toBe(false);
     adapter.stop();
-    expect(captured!.aborted).toBe(true);
-    // R8#6: shutdown-abort → пустой батч, без ретраев и throw
-    await expect(pending).resolves.toEqual([]);
-  });
+    expect(await adapter.updates()).toEqual([]);
+  }, 10_000);
 });
 
 describe('Telegram getUpdates: per-request timeout long-poll', () => {

@@ -31,9 +31,14 @@
 ### VK
 
 1. Создай сообщество (VK Group) на vk.com.
-2. В настройках сообщества → «Работа с API» создай ключ long-poll API (права `messages`,
-   `groups`). Это `VK_GROUP_TOKEN`.
+2. В настройках сообщества → «Работа с API» создай ключ long-poll API. Обязательные права
+   community-ключа: **«Управление сообществом»** (bots long-poll + отправка/кнопки) и
+   **«Документы»** (docs-upload вложений/file-mode). Это `VK_GROUP_TOKEN`.
 3. Укажи `groupId` и токен в конфиге (см. пример ниже).
+
+Движок канала — [vk-io](https://www.npmjs.com/package/vk-io) (updates.polling + api-слой): ключ/сервер
+long-poll и ре-коннект ведёт SDK, внешний фасад `VkAdapter` (send/updates/capabilities) не изменился.
+Референс паттернов — `@openclaw-vk/vk` (зависимостью не является).
 
 ### Конфигурация
 
@@ -111,7 +116,7 @@ VK: peer_id пользователя или -group_id сообщества):
 | Переменная | Назначение |
 |---|---|
 | `TG_NOTIFIER_BOT_TOKEN` | токен Telegram-бота от BotFather |
-| `VK_GROUP_TOKEN` | long-poll API key VK сообщества |
+| `VK_GROUP_TOKEN` | long-poll API key VK сообщества (права «Управление сообществом» + «Документы») |
 | `TELEGRAM_PROXY` / `HTTPS_PROXY` | прокси для Bot API (опционально) |
 
 ### systemd user-unit (разворачивание демона как сервиса)

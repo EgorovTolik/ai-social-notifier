@@ -1,6 +1,15 @@
-// VkAdapter — VK Bots API канал (каркас).
+// VkAdapter — VK Bots API канал.
 // Контракт тот же, что у TelegramAdapter: send/updates/capabilities по ChannelAdapter.
+// Task-41: движок канала — vk-io (обёрнут внутрь VkAdapter; фасад не менялся):
+//   - updates: vk.updates.startPolling() + подписки message_new/message_event → буфер Inbound,
+//     updates() демона = drain буфера (key/server/reconnect — внутри vk-io, свой поллер выкинут);
+//   - API-вызовы (messages.send/docs.*) — через vk.api.* (apiBaseUrl подставляется из opts.baseUrl
+//     для мок-сервера тестов); multipart-загрузка на upload_url — обычный fetch (fetchImpl).
+// Референс паттернов: @openclaw-vk/vk (npm pack, НЕ зависимость). См. flow-ai/results-41-vk-io-integration.md.
 // См. flow-ai/task-07-vk.md и DESIGN.md (Абстракция каналов, Reply-цепочки, Chunking).
+import { VK } from 'vk-io';
+import { Agent as HttpAgent } from 'node:http';
+import type { Agent } from 'node:https';
 import { readFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
@@ -20,7 +29,7 @@ import type {
 } from './types.js';
 
 export interface VkAdapterOptions {
-  /** ID группы (group_id для getLongPollServer/docs API). */
+  /** ID группы (group_id для pollingGroupId/docs API). */
   groupId: string | number;
   /** Access token (из env:VK_TOKEN и т.п. — уже развёрнут конфигом). */
   token: string;
@@ -34,6 +43,8 @@ export interface VkAdapterOptions {
   baseUrl?: string;
   /** Имя env-переменной с прокси (опционально, паттерн proxyEnv как у TG). См. TODO ниже. */
   proxyEnv?: string;
+  /** Task-41: HTTPS-agent для vk-io (api + long-poll). В конфиге пока не используется. */
+  agent?: Agent;
   /** Registry цепочек (sessionKey+channel → lastMsgId). Если не передан — без цепочек. */
   chain?: ChainRegistry;
   /** Threshold file-mode из конфига largeMessageAsFile. */
@@ -41,7 +52,8 @@ export interface VkAdapterOptions {
   fileModeEnabled?: boolean;
   /** Куда писать файл в file-mode (обычно <stateDir>/files). */
   filesDir?: string;
-  /** fetch-реализация (для тестов). По умолчанию global fetch. */
+  /** @deprecated (task-41) fetch-реализация: API-вызовы и long-poll теперь внутри vk-io (node-fetch),
+   *  fetchImpl используется ТОЛЬКО multipart-загрузкой на VK upload server. Оставлен для совместимости. */
   fetchImpl?: typeof fetch;
   /** База backoff для flood/network retry (мс). Default 500. */
   backoffBaseMs?: number;
@@ -71,11 +83,11 @@ export interface VkAdapterOptions {
   /** Ворнер (allowlist-игнор, proxy-warn, reconnect-warn). Default console.warn('[vk] ...'). */
   warn?: (line: string) => void;
   now?: () => number;
-  /** Task-36: wait long-poll key в a_check URL (секунды). Default 25; укорачивается в тестах. */
+  /** @deprecated (task-41) wait long-poll key: поллинг ведёт vk-io — опция не используется (принята для совместимости). */
   pollWaitSec?: number;
-  /** Task-36: запас long-poll таймаута поверх wait long-poll key (мс). Default 10000 (wait+10s). */
+  /** @deprecated (task-41) запас long-poll таймаута: поллинг ведёт vk-io — опция не используется (принята для совместимости). */
   pollFetchMarginMs?: number;
-  /** Task-36: per-request таймаут коротких API-вызовов vkFormPost (send/docs.* и т.п., мс).
+  /** Task-36: per-request таймаут коротких API-вызовов (send/docs.* и т.п., мс) — прокинут в vk-io apiTimeout.
    *  Зависший send не должен держать fan-out. Default 30000. */
   apiTimeoutMs?: number;
   /** Task-36: per-request таймаут multipart-загрузки на VK upload server (мс). Default 60000. */
@@ -86,18 +98,22 @@ const DEFAULT_BASE_URL = 'https://api.vk.com/method/';
 /** Версия VK API во всех вызовах (параметр `v`). См. flow-ai/task-17-vk-live.md. */
 const API_VERSION = '5.199';
 const DEFAULT_TEXT_LIMIT = 4000;
-const MAX_POLL_ITERATIONS = 5;
 const DEFAULT_BACKOFF_BASE_MS = 500;
 const DEFAULT_BACKOFF_CAP_MS = 8000;
 const DEFAULT_FLOOD_CAP_MS = 30000;
 /** Явные дефолты раздельных бюджетов ретраев messages.send (R6#2). */
 const DEFAULT_MAX_FLOOD_RETRIES = 3;
 const DEFAULT_MAX_NETWORK_RETRIES = 3;
-/** Task-36: дефолтный wait long-poll key VK в a_check URL (секунды); opts.pollWaitSec переопределяет. */
-const DEFAULT_LONG_POLL_WAIT_SEC = 25;
-/** Task-36: дефолтный запас per-request таймаута long-poll fetch поверх wait (мс): wait+10s. */
-const DEFAULT_POLL_FETCH_MARGIN_MS = 10_000;
-/** Task-36: дефолтный per-request таймаут коротких API-вызовов (messages.send/docs.*) — мс. */
+/** Task-41: rate-limit vk-io api-воркера (запросов/сек; default vk-io = 3 — чанк-серии длинных
+ *  сообщений замедлялись бы до ~12мс×N… нет, до 378мс на вызов). Поднятый лимит снимает троттлинг. */
+const VK_API_LIMIT = 100;
+/** Task-41: grace-окно drain'а буфера после старта поллинга (мс): первый a_check-цикл
+ *  (getLongPollServer + fetch) мог ещё не вернуться — без окна ранний updates() вернул бы []. */
+const DEFAULT_UPDATES_GRACE_MS = 400;
+/** Task-41: кап размера буфера Inbound (защита от накопления при молчащем drain). */
+const UPDATE_BUFFER_MAX = 5000;
+/** Task-36: дефолтный per-request таймаут коротких API-вызовов (messages.send/docs.*) — мс.
+ *  Прокинут в vk-io apiTimeout. */
 const DEFAULT_API_TIMEOUT_MS = 30_000;
 /** Task-36: дефолтный per-request таймаут VK upload server (multipart) — мс. */
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
@@ -150,13 +166,21 @@ export class VkAdapter implements ChannelAdapter {
   private readonly warn: (line: string) => void;
   private readonly now: () => number;
   private readonly onUnknownPeer?: (peerId: string | number, text?: string) => void;
-  /** Task-36: per-request таймауты fetch (live-инцидент 23-12: зависший a_check блокировал pollLoop намертво). */
-  private readonly pollWaitSec: number;
-  private readonly pollFetchMarginMs: number;
+  /** Task-36→41: per-request таймаут API-вызовов (прокинут в vk-io apiTimeout). */
   private readonly apiTimeoutMs: number;
   private readonly uploadTimeoutMs: number;
-  /** R8#6: abort in-flight long-poll при graceful shutdown. */
-  private readonly pollStop = new AbortController();
+  /** Task-41: движок vk-io — API-слой (vk.api.*) + updates.long-poll. */
+  private readonly vk: VK;
+  /** Task-41: буфер нормализованных Inbound — подписки message_new/message_event пишут сюда,
+   *  updates() демона = drain. Кап UPDATE_BUFFER_MAX (drop oldest + warn). */
+  private readonly updateBuffer: Inbound[] = [];
+  /** Task-41: graceful-stop флаг (stop()). */
+  private stopped = false;
+  /** Task-41: ленивый старт поллинга (первый updates()); ретрай старта не чаще раз в 5с. */
+  private startPromise?: Promise<void>;
+  private pollingStartedOk = false;
+  private pollingFailedAt?: number;
+  private pollingStartedAt = 0;
   /** Монотонный счётчик для random_id (task-19): сбрасывается при смене миллисекунды. */
   private lastRandomTs = -1;
   private randomSeq = 0;
@@ -194,8 +218,6 @@ export class VkAdapter implements ChannelAdapter {
     this.warn = opts.warn ?? ((l) => console.warn(`[vk] ${l}`));
     this.now = opts.now ?? Date.now;
     this.onUnknownPeer = opts.onUnknownPeer;
-    this.pollWaitSec = opts.pollWaitSec ?? DEFAULT_LONG_POLL_WAIT_SEC;
-    this.pollFetchMarginMs = opts.pollFetchMarginMs ?? DEFAULT_POLL_FETCH_MARGIN_MS;
     this.apiTimeoutMs = opts.apiTimeoutMs ?? DEFAULT_API_TIMEOUT_MS;
     this.uploadTimeoutMs = opts.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS;
 
@@ -204,6 +226,49 @@ export class VkAdapter implements ChannelAdapter {
     if (this.proxyEnv && process.env[this.proxyEnv]) {
       this.warn(`proxyEnv "${this.proxyEnv}" задан, но прокси-маршрутизация в v1 не реализована — отправка напрямую.`);
     }
+
+    // Task-41: движок vk-io. apiBaseUrl из opts.baseUrl (хвостовой '/' срезан — vk-io сам доклеивает
+    // '/method'): мок-сервер тестов живёт на http://127.0.0.1:PORT/method и парсит form-urlencoded
+    // тело vk-io (URLSearchParams) — DI-точка сохранена. pollingGroupId → Bots Long Poll внутри SDK.
+    this.vk = new VK({
+      token: this.token,
+      pollingGroupId: Number.isFinite(gidNum) && gidNum !== 0 ? Math.trunc(gidNum) : undefined,
+      apiVersion: API_VERSION,
+      apiBaseUrl: this.baseUrl.replace(/\/+$/, ''),
+      apiLimit: VK_API_LIMIT,
+      // Сетевые сбои API-вызовов → мгновенный reject в свой retry-цикл sendMessageWithRetry
+      // (раздельные бюджеты flood/network, R6#2), без внутренних повторов vk-io с задержкой apiWait.
+      apiRetryLimit: 0,
+      apiTimeout: this.apiTimeoutMs,
+      // DI мок-сервера: http://-baseUrl требует http.Agent — дефолтный https.globalAgent node-fetch
+      // реджектит http-URL (ERR_INVALID_PROTOCOL «Protocol http: not supported»). opts.agent приоритетен.
+      // Каст: vk-io типизирует поле как https.Agent, но node-fetch принимает любой агент рантайма.
+      agent: (opts.agent ?? (this.baseUrl.startsWith('http://') ? (new HttpAgent() as unknown as Agent) : undefined)),
+    });
+    // Task-41: ПОДПИСКА НА СЫРОЙ longpoll-апдейт. Прямые подписки vk.updates.on('message_new') не
+    // годятся для mapUpdate: MessageContext.applyPayload полифиллит object апдейтов БЕЗ client_info
+    // двойной обёрткой {message:{message:…}} — сырой объект теряется (проверено мок-прогоном).
+    // PollingTransport биндит handleWebhookUpdate в момент startPolling() (наш поллинг ленивый —
+    // стартует на первом updates()), поэтому подменяем метод раньше и кормим буфер СЫРЫМ апдейтом
+    // (та же форма, что давал старый поллер → mapUpdate 1-в-1), пропуская вызов в оригинальный
+    // dispatch vk-io (контексты/прочие middleware — для паритета).
+    const updatesAny = this.vk.updates as unknown as {
+      handleWebhookUpdate: (update: Record<string, any>) => Promise<void>;
+      on: (ev: string, h: (e: unknown) => void) => void;
+    };
+    const baseHandleWebhookUpdate = updatesAny.handleWebhookUpdate.bind(this.vk.updates);
+    updatesAny.handleWebhookUpdate = (update: Record<string, any>): Promise<void> => {
+      try {
+        if (update && typeof update === 'object' && typeof update.type === 'string') {
+          this.enqueueRawUpdate(update);
+        }
+      } catch (err) {
+        this.warn(`updates: ошибка нормализации апдейта — ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return baseHandleWebhookUpdate(update);
+    };
+    // 'error'-событие transport/composer'а (вне типов контекстов — через cast; паттерн из спайка).
+    updatesAny.on('error', (err) => this.warn(`updates error: ${err instanceof Error ? err.message : String(err)}`));
   }
 
   capabilities(): ChannelCapabilities {
@@ -217,9 +282,14 @@ export class VkAdapter implements ChannelAdapter {
     };
   }
 
-  /** R8#6: прервать in-flight long-poll (shutdown демона). */
+  /** R8#6/Task-41: graceful stop — останавливает vk-io updates-поллинг и grace-цикл drain'а. */
   stop(): void {
-    this.pollStop.abort();
+    this.stopped = true;
+    try {
+      void this.vk.updates.stop().catch((err: unknown) => this.warn(`updates.stop: ${String(err)}`));
+    } catch {
+      // транспорт уже остановлен / не стартовал — shutdown не должен висеть
+    }
   }
 
   /**
@@ -238,11 +308,16 @@ export class VkAdapter implements ChannelAdapter {
    * Без ретраев (fire-and-forget): ошибки propagate'ятся — daemon ловит warn'ом.
    */
   async markRead(peerId: string | number): Promise<void> {
-    const { ok, status, data } = await this.vkFormPost('messages.markAsRead', {
-      peer_id: String(peerId),
-    });
-    if (!ok || !data || (typeof data === 'object' && data.error_code !== undefined)) {
-      throw this.mapError(data ?? { error_code: status, error_msg: `HTTP ${status}` });
+    let data: any;
+    try {
+      data = await this.apiCall('messages.markAsRead', { peer_id: String(peerId) });
+    } catch (err) {
+      const vkErr = this.asVkApiError(err);
+      if (vkErr !== undefined) throw this.mapError(vkErr);
+      throw err;
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data) && data.error_code !== undefined) {
+      throw this.mapError(data);
     }
   }
 
@@ -491,70 +566,71 @@ export class VkAdapter implements ChannelAdapter {
     return { lastSent, mediaMsgIds, failures };
   }
 
-  /** Long-poll updates. `since` игнорируется (VK не имеет offset-семантики) — задокументировано. */
+  /**
+   * Task-41: drain внутреннего буфера Inbound. Поллинг ведёт vk-io (updates.polling): подписки
+   * message_new/message_event нормализуют mapUpdate и кладут в буфер — здесь только выгребание.
+   * `since` игнорируется (VK не имеет offset-семантики) — задокументировано.
+   * Grace-окно DEFAULT_UPDATES_GRACE_MS после старта поллинга: первый a_check-цикл (getLongPollServer
+   * + fetch lp-сервера через мок/сеть) мог ещё не вернуться — ждём первые апдейты до капа окна,
+   * чтобы ранний drain не вернул [] при уже инъецированных апдейтах.
+   */
   async updates(_since?: string | number): Promise<Inbound[]> {
-    let server = await this.getLongPollServer();
-    for (let attempt = 0; attempt < MAX_POLL_ITERATIONS; attempt++) {
-      let data: any;
-      // Task-36: per-request таймаут a_check-fetch — stalled-соединение больше не блокирует
-      // pollLoop вечностью (live-инцидент 23-12-2026). wait из URL + margin (wait+10s по дефолту);
-      // комбинирован с pollStop через AbortSignal.any (graceful shutdown как и раньше).
-      let pollTimeout: AbortSignal | undefined;
-      try {
-        const url = `${server.server}?act=a_check&key=${encodeURIComponent(server.key)}&ts=${encodeURIComponent(String(server.ts))}&wait=${this.pollWaitSec}`;
-        // Task-36: per-request таймаут = wait (сек) + margin (мс) — wait+10s по дефолту.
-        pollTimeout = AbortSignal.timeout(this.pollWaitSec * 1000 + this.pollFetchMarginMs);
-        // R8#6: signal для graceful shutdown — fetch обрывается немедленно при stop()
-        const res = await this.fetchImpl(url, { signal: AbortSignal.any([this.pollStop.signal, pollTimeout]) });
-        data = await res.json();
-      } catch (err) {
-        // R8#6: shutdown-abort — не ретраим, отдаём пустой батч
-        if (this.pollStop.signal.aborted) return [];
-        // drop/network обрыв → backoff + retry, ts не теряется
-        if (attempt === MAX_POLL_ITERATIONS - 1) {
-          throw new TgNotifierError('VALIDATION', `VK long-poll failed after retries: ${String(err)}`);
-        }
-        const waitMs = this.backoffDelay(attempt + 1);
-        // Task-36: timeout-abort помечаем «timeout» в warn (retry-путь тот же — attempt++/backoff).
-        const timedOut = pollTimeout !== undefined && pollTimeout.aborted;
-        this.warn(
-          timedOut
-            ? `long-poll timeout (${String(err)}): retry через ${waitMs}ms (attempt ${attempt + 1})`
-            : `long-poll сетевая ошибка (${String(err)}): retry через ${waitMs}ms (attempt ${attempt + 1})`,
-        );
-        await this.sleepFn(waitMs);
-        continue;
-      }
-      if (data?.failed === 1) {
-        // ts устарел → обновить ts и повторить на том же сервере
-        server = { ...server, ts: data.ts ?? server.ts };
-        continue;
-      }
-      if (data?.failed === 2) {
-        // сервер мёртв → пере-получить getLongPollServer
-        server = await this.getLongPollServer();
-        continue;
-      }
-      if (data?.failed === 3) {
-        // «слишком много апдейтов» / лимит → повторить poll на том же сервере с обновлённым ts
-        // (без пере-получения сервера). Task-19 / results-18 §5.3.
-        if (data.ts !== undefined && data.ts !== null) {
-          server = { ...server, ts: data.ts };
-        }
-        // R14 #6: отличаем от сетевого ретрая — это штатный повторный poll с обновлённым ts.
-        this.warn(`long-poll failed=3 (too many updates): повторный poll с обновлённым ts (attempt ${attempt + 1})`);
-        continue;
-      }
-      if (data?.error_code !== undefined) {
-        throw this.mapError(data);
-      }
-      const updates = Array.isArray(data?.updates) ? data.updates : [];
-      return (updates as any[])
-        .map((u) => this.mapUpdate(u))
-        .filter((inbound): inbound is Inbound => inbound !== null)
-        .filter((inbound) => this.isAllowedPeer(inbound));
+    if (this.stopped) return [];
+    await this.ensurePolling();
+    while (
+      this.updateBuffer.length === 0 &&
+      !this.stopped &&
+      Date.now() - this.pollingStartedAt < DEFAULT_UPDATES_GRACE_MS
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
-    throw new TgNotifierError('VALIDATION', 'VK long-poll: too many retries');
+    return this.updateBuffer.splice(0, this.updateBuffer.length);
+  }
+
+  /**
+   * Task-41: ленивый старт поллинга vk-io (первый updates()). Ошибка старта (невалидный токен и т.п.)
+   * — warn + ретрай не чаще раза в 5с (следующий updates()-цикл демона попробует снова).
+   */
+  private ensurePolling(): Promise<void> {
+    if (this.stopped || this.pollingStartedOk) return Promise.resolve();
+    const failedRecently = this.pollingFailedAt !== undefined && Date.now() - this.pollingFailedAt < 5000;
+    if (this.startPromise !== undefined && !failedRecently) return this.startPromise;
+    this.pollingStartedAt = Date.now();
+    this.pollingFailedAt = undefined;
+    this.startPromise = this.vk.updates
+      .startPolling()
+      .then(() => {
+        this.pollingStartedOk = true;
+      })
+      .catch((err: unknown) => {
+        this.pollingFailedAt = Date.now();
+        this.warn(`updates polling не стартовала: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    return this.startPromise;
+  }
+
+  /**
+   * Task-41: сырой longpoll/webhook-апдейт → mapUpdate (маппинг 1-в-1 со старым поллером)
+   * → allowlist-фильтр → буфер. Вызывается из подписок vk.updates; публичный шов pushRawUpdate()
+   * — для тестов (детерминированная инъекция без lp-цикла).
+   */
+  private enqueueRawUpdate(update: any): void {
+    const inbound = this.mapUpdate(update);
+    if (inbound === null) return;
+    if (!this.isAllowedPeer(inbound)) return;
+    if (this.updateBuffer.length >= UPDATE_BUFFER_MAX) {
+      const dropped = this.updateBuffer.splice(0, this.updateBuffer.length - UPDATE_BUFFER_MAX + 1);
+      this.warn(`буфер updates переполнен (${UPDATE_BUFFER_MAX}) — отброшено ${dropped.length} старых апдейтов`);
+    }
+    this.updateBuffer.push(inbound);
+  }
+
+  /**
+   * @internal (task-41) Шов для тестов/отладки: сырой апдейт ({type, object, …}) в тот же буфер,
+   * что и poll-подписки (тот же mapUpdate + allowlist). Демон его НЕ вызывает.
+   */
+  pushRawUpdate(update: Record<string, any>): void {
+    this.enqueueRawUpdate(update);
   }
 
   /**
@@ -605,7 +681,13 @@ export class VkAdapter implements ChannelAdapter {
     if (snackbar !== undefined && snackbar.trim() !== '') {
       params.event_data = JSON.stringify({ type: 'show_snackbar', text: snackbar.slice(0, 90) });
     }
-    await this.vkFormPost('messages.sendMessageEventAnswer', params);
+    try {
+      await this.apiCall('messages.sendMessageEventAnswer', params);
+    } catch (err) {
+      const vkErr = this.asVkApiError(err);
+      if (vkErr !== undefined) throw this.mapError(vkErr);
+      throw err;
+    }
   }
 
   private mapUpdate(update: any): Inbound | null {
@@ -821,10 +903,13 @@ export class VkAdapter implements ChannelAdapter {
    * возвращаем undefined (daemon пишет meta-only + warn, входящее не блокируется).
    */
   async resolveDocUrl(ownerId: number, docId: number): Promise<string | undefined> {
-    const { ok, data } = await this.vkFormPost('docs.getById', {
-      docs: `${ownerId}_${docId}`,
-    });
-    if (!ok || !data || data.error_code !== undefined) return undefined;
+    let data: any;
+    try {
+      data = await this.apiCall('docs.getById', { docs: `${ownerId}_${docId}` });
+    } catch {
+      return undefined;
+    }
+    if (!data || data.error_code !== undefined) return undefined;
     const items = Array.isArray(data.items) ? data.items : Array.isArray(data) ? data : [];
     const url = items[0]?.url;
     return typeof url === 'string' && url !== '' ? url : undefined;
@@ -848,98 +933,104 @@ export class VkAdapter implements ChannelAdapter {
   }
 
   /**
-   * VK Bots API понимает ТОЛЬКО form-urlencoded / query-параметры (не JSON-body).
-   * Все вызовы messages.* / groups.* / docs.* идут через этот хелпер.
-   * См. диагностику в flow-ai/task-17-vk-live.md.
+   * Task-41: единая точка вызова VK API через vk-io (access_token/v=5.199/apiBaseUrl внутри SDK;
+   * тело — form-urlencoded URLSearchParams — мок-сервер тестов его парсит, см. results-41 §3).
+   * Возвращает развёрнутый response: vk-io сам снимает обёртку {response} реального VK и реджектит
+   * обораченные ошибки {error:{error_code}} как APIError{code}; мок-сервер отвечает ПЛОСКИМИ
+   * объектами без обёртки — они приходят resolved-value (error_code проверяется на месте вызывающим).
    */
-  private async vkFormPost(
-    method: string,
-    params: Record<string, unknown>,
-  ): Promise<{ ok: boolean; status: number; data: any }> {
-    const body = new URLSearchParams();
-    for (const [key, value] of Object.entries({ ...params, access_token: this.token, v: API_VERSION })) {
-      if (value !== undefined && value !== null) body.append(key, String(value));
+  private async apiCall(method: string, params: Record<string, unknown>): Promise<any> {
+    const clean: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(params)) {
+      if (value !== undefined && value !== null) clean[key] = value;
     }
-    // Task-36: per-request таймаут короткого API-вызова — зависший send/docs.* не держит вызывающего.
-    const res = await this.fetchImpl(`${this.baseUrl}${method}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body,
-      signal: AbortSignal.timeout(this.apiTimeoutMs),
-    });
-    let data = await res.json().catch(() => null);
-    // Real VK (v5.x) заворачивает результат в `response`, ошибку в `error`.
-    // Мок возвращает плоские объекты — разворачиваем только когда обёртка реально есть.
-    if (data && typeof data === 'object' && !Array.isArray(data)) {
-      if (data.error !== undefined && data.error !== null) data = data.error;
-      else if ('response' in data) data = data.response;
-    }
-    return { ok: res.ok, status: res.status, data };
+    return this.vk.api.call(method, clean);
   }
 
-  private async getLongPollServer(): Promise<{ server: string; key: string; ts: number | string }> {
-    const { ok, status, data } = await this.vkFormPost('groups.getLongPollServer', { group_id: this.groupId });
-    if (!ok || !data || data.error_code !== undefined) {
-      throw this.mapError(data ?? { error_code: status, error_msg: `HTTP ${status}` });
+  /**
+   * Task-41: VK API-ошибка из reject vk-io (APIError с числовым .code) → форма mapError;
+   * сетевой сбой (без числового code) → undefined (отдельная ветка network-retry).
+   */
+  private asVkApiError(err: unknown): { error_code: number; error_msg: string } | undefined {
+    if (err instanceof Error && typeof (err as unknown as { code?: unknown }).code === 'number') {
+      return { error_code: (err as unknown as { code: number }).code, error_msg: err.message };
     }
-    if (!data.server || !data.key) {
-      throw new TgNotifierError('VALIDATION', 'VK groups.getLongPollServer: ответ без server/key');
-    }
-    return { server: String(data.server), key: String(data.key), ts: data.ts ?? 0 };
+    return undefined;
   }
 
   private async sendMessageWithRetry(params: Record<string, unknown>): Promise<any> {
     // R6#2: два РАЗДЕЛЬНЫХ счётчика ретраев с независимыми бюджетами/backoff-цепочками:
     //   - floodRetries — VK FloodControl (error_code 9), ожидание по retry_after (кап floodCapMs);
-    //   - networkRetries — сетевые ошибки fetch/JSON, экспоненциальный backoff (backoffDelay).
+    //   - networkRetries — сетевые ошибки транспорта, экспоненциальный backoff (backoffDelay).
     // Счётчики не общие: сетевые ретраи не съедают flood-бюджет и наоборот.
+    // Task-41: транспорт — vk.api через apiCall; формы ответа нормализуются ниже (live response / мок).
     let floodRetries = 0;
     let networkRetries = 0;
     for (;;) {
+      let data: any; // успешный резолв apiCall
+      let vkFailure: { error_code?: number; error_msg?: string; retry_after?: unknown } | undefined;
+      let netErr: unknown;
       try {
-        const { ok, status, data } = await this.vkFormPost('messages.send', params);
-        // R14 #4: 2xx с пустым телом / {"response": null} — явная валидация,
-        // а не mapError «unknown VK error» (data здесь уже развёрнут vkFormPost'ом).
-        if (ok && (data === null || data === undefined)) {
-          throw new TgNotifierError('VALIDATION', 'VK messages.send: пустой ответ VK.');
-        }
-        // Реальный VK возвращает id сообщения в `response` (число); мок — {message:{id}}.
-        if (ok && data && data.error_code === undefined) {
-          // id: числовой `response` (реальный VK) либо data.message.id (мок/плоский ответ)
-          const id = typeof data === 'number'
-            ? data
-            : (data as any)?.message?.id ?? (data && typeof data === 'object' ? (data as any).response : undefined);
-          if (id !== undefined && id !== null && String(id).trim() !== '') {
-            return { message: { id } };
+        data = await this.apiCall('messages.send', params);
+        // Нормализация форм: real-VK {response}/мок-плоские объекты. Мок может отдать ошибку БЕЗ
+        // обёртки {error} (vk-io тогда резолвит плоский объект) — ловим error_code на resolved-value.
+        if (data && typeof data === 'object' && !Array.isArray(data)) {
+          if (data.error_code !== undefined) {
+            vkFailure = data as { error_code?: number; error_msg?: string; retry_after?: unknown };
+            data = undefined;
+          } else if ('response' in data) {
+            data = data.response; // разворот плёночной/live-обёртки (мок-формы)
           }
-          // 2xx-ответ без id (аномалия/сценарий мока no_msg_id) — валидационная ошибка, не mapError.
-          throw new TgNotifierError('VALIDATION', 'VK messages.send: ответ без id сообщения.');
         }
-        // Ошибка VK — маппим/ретраим
-        if (data?.error_code === 9) {
-          // FloodControl → retry с бэкоффом; уважаем retry_after полностью (кап floodCapMs)
+      } catch (err) {
+        // VK API-ошибка (APIError vk-io: числовой code) — отдельная ветка от сетевых сбоев.
+        const vkErr = this.asVkApiError(err);
+        if (vkErr !== undefined) vkFailure = vkErr;
+        else netErr = err;
+      }
+      if (vkFailure !== undefined) {
+        if (vkFailure.error_code === 9) {
+          // FloodControl → retry с бэкоффом; уважаем retry_after полностью (кап floodCapMs).
+          // Примечание task-41: retry_after доходит ТОЛЬКО в плоской мок-форме — APIError vk-io
+          // его теряет (real-VK оборачивает ошибку в {error}, vk-io реджектит без payload) → fallback
+          // на backoff-базу. См. ограничения в results-41 §6.
           floodRetries += 1;
           if (floodRetries > this.maxFloodRetries) {
-            throw new TgNotifierError('VALIDATION', `VK FloodControl после ${this.maxFloodRetries} retry: ${data.error_msg ?? ''}`);
+            throw new TgNotifierError('VALIDATION', `VK FloodControl после ${this.maxFloodRetries} retry: ${vkFailure.error_msg ?? ''}`);
           }
-          const retryAfter = Number(data.retry_after ?? 0);
+          const retryAfter = Number(vkFailure.retry_after ?? 0);
           const waitMs = Math.min(Math.max(this.backoffBaseMs, retryAfter * 1000), this.floodCapMs);
           this.log(`messages.send flood(9): sleep ${waitMs}ms (floodRetry ${floodRetries}/${this.maxFloodRetries})`);
           await this.sleepFn(waitMs);
           continue;
         }
-        throw this.mapError(data ?? { error_code: status, error_msg: `HTTP ${status}` });
-      } catch (err) {
-        if (err instanceof TgNotifierError) throw err;
+        throw this.mapError(vkFailure);
+      }
+      if (netErr !== undefined) {
         // сетевая ошибка → свой backoff-счётчик + retry
         networkRetries += 1;
         if (networkRetries > this.maxNetworkRetries) {
-          throw new TgNotifierError('VALIDATION', `VK messages.send network error after ${this.maxNetworkRetries} retries: ${String(err)}`);
+          throw new TgNotifierError('VALIDATION', `VK messages.send network error after ${this.maxNetworkRetries} retries: ${String(netErr)}`);
         }
         const waitMs = this.backoffDelay(networkRetries);
-        this.warn(`messages.send сетевая ошибка (${String(err)}): retry через ${waitMs}ms (networkRetry ${networkRetries}/${this.maxNetworkRetries})`);
+        this.warn(`messages.send сетевая ошибка (${String(netErr)}): retry через ${waitMs}ms (networkRetry ${networkRetries}/${this.maxNetworkRetries})`);
         await this.sleepFn(waitMs);
+        continue;
       }
+      // R14 #4: 2xx с пустым телом / {"response": null} — явная валидация,
+      // а не mapError «unknown VK error».
+      if (data === null || data === undefined) {
+        throw new TgNotifierError('VALIDATION', 'VK messages.send: пустой ответ VK.');
+      }
+      // Реальный VK возвращает id сообщения в `response` (число — vk-io уже развернул); мок — {message:{id}}.
+      const id = typeof data === 'number'
+        ? data
+        : (data as any)?.message?.id ?? (data && typeof data === 'object' ? (data as any).response : undefined);
+      if (id !== undefined && id !== null && String(id).trim() !== '') {
+        return { message: { id } };
+      }
+      // 2xx-ответ без id (аномалия/сценарий мока no_msg_id) — валидационная ошибка, не mapError.
+      throw new TgNotifierError('VALIDATION', 'VK messages.send: ответ без id сообщения.');
     }
   }
 
@@ -966,13 +1057,19 @@ export class VkAdapter implements ChannelAdapter {
     // 1) docs.getMessagesUploadServer → upload_url. Task-32 live-факт (probe 32): актуальный
     // API требует `peer_id` («One of the parameters…: peer_id is required for community
     // messages», error 100 без него) — передаём BOTH group_id и peer_id таргета отправки.
-    const r1 = await this.vkFormPost('docs.getMessagesUploadServer', {
-      group_id: this.groupId,
-      ...(peerId !== undefined ? { peer_id: String(peerId) } : {}),
-    });
-    const info = r1.data;
-    if (!r1.ok || !info || info.error_code !== undefined) {
-      throw this.mapError(info ?? { error_code: r1.status, error_msg: `HTTP ${r1.status}` });
+    let info: any;
+    try {
+      info = await this.apiCall('docs.getMessagesUploadServer', {
+        group_id: this.groupId,
+        ...(peerId !== undefined ? { peer_id: String(peerId) } : {}),
+      });
+    } catch (err) {
+      const vkErr = this.asVkApiError(err);
+      if (vkErr !== undefined) throw this.mapError(vkErr);
+      throw err;
+    }
+    if (!info || (typeof info === 'object' && info.error_code !== undefined)) {
+      throw this.mapError(info ?? {});
     }
     const uploadUrl = info.upload_url ?? info.uploadUrl;
     if (!uploadUrl) throw new TgNotifierError('VALIDATION', 'VK docs.getMessagesUploadServer: нет upload_url');
@@ -1008,14 +1105,20 @@ export class VkAdapter implements ChannelAdapter {
     //    метод; docs.saveMessagesUpload умерла — error 3 «Unknown method»). group_id+file+
     //    title live-подтверждены; owner_id в ответе может быть peer'ом диалога — attachment
     //    строим ниже из doc.owner_id ОТВЕТА, а не из groupId (results-35).
-    const r3 = await this.vkFormPost('docs.save', {
-      group_id: this.groupId,
-      file,
-      title: filename,
-    });
-    const saved = r3.data;
-    if (!r3.ok || !saved || saved.error_code !== undefined) {
-      throw this.mapError(saved ?? { error_code: r3.status, error_msg: `HTTP ${r3.status}` });
+    let saved: any;
+    try {
+      saved = await this.apiCall('docs.save', {
+        group_id: this.groupId,
+        file,
+        title: filename,
+      });
+    } catch (err) {
+      const vkErr = this.asVkApiError(err);
+      if (vkErr !== undefined) throw this.mapError(vkErr);
+      throw err;
+    }
+    if (!saved || (typeof saved === 'object' && saved.error_code !== undefined)) {
+      throw this.mapError(saved ?? {});
     }
     const doc = saved?.doc;
     const ownerId = doc?.owner_id;

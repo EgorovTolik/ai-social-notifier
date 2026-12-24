@@ -15,7 +15,7 @@ export class MockVkApi {
     this.nextMsgId = 1000;
     this.nextTs = 1;
     this.nextCmid = 100;
-    this.scenarios = { failed1: 0, failed2: 0, failed3: 0, flood: 0, drop: 0, no_msg_id: 0, response_null: 0, upload_no_server: 0 };
+    this.scenarios = { failed1: 0, failed2: 0, failed3: 0, flood: 0, drop: 0, no_msg_id: 0, response_null: 0, upload_no_server: 0, net_err: 0 };
     /** R14 #7: true → messages.send отвечает реальной live-формой {"response": <msg_id>} (число). */
     this.numericResponse = false;
     this.floodRetryAfter = 0;
@@ -27,6 +27,8 @@ export class MockVkApi {
     this.fileSeq = 1;
     /** Task-33: сценарий docs.getById — 'url' | 'no_url' | 'error'. */
     this.docGetByIdMode = 'url';
+    /** Task-41: true → messages.markAsRead отвечает обёрнутой ошибкой {error:{error_code:15}}. */
+    this.markReadError = false;
     /** Task-33: имя раздаваемого файла /download/<name>. */
     this.downloadBytes = Buffer.from('mockvkmedia', 'utf8');
   }
@@ -182,10 +184,11 @@ export class MockVkApi {
   reset() {
     this.queue = [];
     this.log = [];
-    this.scenarios = { failed1: 0, failed2: 0, failed3: 0, flood: 0, drop: 0, no_msg_id: 0, response_null: 0, upload_no_server: 0 };
+    this.scenarios = { failed1: 0, failed2: 0, failed3: 0, flood: 0, drop: 0, no_msg_id: 0, response_null: 0, upload_no_server: 0, net_err: 0 };
     this.numericResponse = false;
     this.floodRetryAfter = 0;
     this.docSaveOwnerId = null;
+    this.markReadError = false;
   }
 
   // ---- internals -----------------------------------------------------------
@@ -313,7 +316,12 @@ export class MockVkApi {
         peer_id: body.peer_id ?? null,
         start_message_id: body.start_message_id ?? null,
         api_version: body.v ?? null,
+        // Task-41: токен приходит в form-body от vk-io — логируем наличие/значение для тестов DI.
+        access_token: body.access_token ?? null,
       });
+      if (this.markReadError) {
+        return sendJson(res, 200, { error: { error_code: 15, error_msg: 'Access denied' } });
+      }
       return sendJson(res, 200, { response: 1 });
     }
 
@@ -362,6 +370,13 @@ export class MockVkApi {
 
   async handleSendMessage(req, res) {
     const body = await readJson(req);
+    // Task-41: сетевой сбой транспорта — обрываем сокет до ответа (node-fetch vk-io реджектит;
+    // APIWorker apiRetryLimit=0 → ошибка доходит до retry-цикла адаптера без внутренних повторов).
+    if (this.scenarios.net_err > 0) {
+      this.scenarios.net_err -= 1;
+      req.socket?.destroy();
+      return;
+    }
     if (this.scenarios.flood > 0) {
       this.scenarios.flood -= 1;
       return sendJson(res, 200, { error_code: 9, error_msg: 'FloodControl', retry_after: this.floodRetryAfter });

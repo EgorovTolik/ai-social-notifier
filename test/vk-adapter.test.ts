@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,10 +10,14 @@ import { TgNotifierError } from '../src/core/errors.js';
 let mock: any;
 let stateDir: string;
 let filesDir: string;
+/** Task-41: трекер адаптеров файла — updates()-тесты стартуют ленивый vk-io поллинг против
+ *  мок-сервера; неостановленный адаптер предыдущего теста выгребал бы lp-очередь мока раньше
+ *  текущего (гонка). afterEach гасит все поллеры. */
+const liveAdapters: Array<{ stop: () => void }> = [];
 
 function makeAdapter(overrides: Record<string, unknown> = {}) {
   const chain = new ChainRegistry(stateDir);
-  return new VkAdapter({
+  const adapter = new VkAdapter({
     groupId: 12345,
     token: 'test-token',
     peerId: 12345,
@@ -24,10 +28,14 @@ function makeAdapter(overrides: Record<string, unknown> = {}) {
     backoffBaseMs: 5,
     ...overrides,
   } as any);
+  liveAdapters.push(adapter);
+  return adapter;
 }
 
-function injectMessage(overrides: Record<string, unknown> = {}) {
-  mock.injectUpdate({
+/** Task-41: инъекция message_new прямо в буфер адаптера (pushRawUpdate-шов) —
+ *  детерминированно, без lp-цикла. Лп-путь через мок-сервер покрыт отдельным интеграционным тестом. */
+function injectMessage(adapter: { pushRawUpdate: (u: Record<string, unknown>) => void }, overrides: Record<string, unknown> = {}) {
+  adapter.pushRawUpdate({
     type: 'message_new',
     object: {
       message: {
@@ -56,6 +64,12 @@ afterAll(async () => {
 
 beforeEach(() => {
   mock.reset();
+});
+
+afterEach(() => {
+  for (const adapter of liveAdapters.splice(0)) {
+    try { adapter.stop(); } catch { /* уже остановлен */ }
+  }
 });
 
 describe('VkAdapter send', () => {
@@ -308,27 +322,20 @@ describe('VkAdapter send', () => {
   });
 
   it('R6#2: сетевые ретраи не съедают flood-бюджет и наоборот (раздельные счётчики)', async () => {
-    // 2 flood(9) + 2 сетевые ошибки = 4 ретрая суммарно. При ОБЩЕМ счётчике (лимит 3)
-    // send упал бы; при раздельных бюджетах (maxFloodRetries=3, maxNetworkRetries=3) — успех.
+    // 2 flood(9) + 2 сетевые ошибки (net_err-сценарий мока: обрыв сокета до ответа; vk-io
+    // apiRetryLimit=0 → сбой доходит до retry-цикла адаптера) = 4 ретрая суммарно. При ОБЩЕМ
+    // счётчике (лимит 3) send упал бы; при раздельных бюджетах (maxFloodRetries=3, maxNetworkRetries=3) — успех.
     mock.scenario('flood', 2);
-    let failNetwork = 2;
-    const flakyFetch = ((input: any, init?: any) => {
-      if (failNetwork > 0) {
-        failNetwork -= 1;
-        return Promise.reject(new Error('mock network failure'));
-      }
-      return fetch(input, init);
-    }) as typeof fetch;
+    mock.scenario('net_err', 2);
     const waits: number[] = [];
     const adapter = makeAdapter({
-      fetchImpl: flakyFetch,
       maxFloodRetries: 3,
       maxNetworkRetries: 3,
       sleep: async (ms: number) => { waits.push(ms); },
     });
     const res = await adapter.send({ text: 'после раздельных ретраев', sessionKey: 'sess-split-retry', shortId: 'sr1' } as any);
     expect(res.msgId).toBeGreaterThan(0);
-    expect(failNetwork).toBe(0);
+    expect((mock as any).scenarios.net_err).toBe(0);
     expect(mock.logEntries()).toHaveLength(1); // ровно одна доставка — без дублей
     // обе backoff-цепочки сработали: flood ждёт ≥ backoffBaseMs, сетевой — экспоненциальный backoff
     expect(waits.length).toBeGreaterThanOrEqual(4);
@@ -363,10 +370,26 @@ describe('VkAdapter form-urlencoded + peer sign (task-17 live)', () => {
   });
 });
 
-describe('VkAdapter updates', () => {
-  it('maps message_new updates to Inbound with replyToMsgId', async () => {
-    injectMessage();
+describe('VkAdapter updates (task-41: drain буфера vk-io)', () => {
+  it('drainит буфер message_new/message_event (pushRawUpdate-шов) → Inbound 1-в-1', async () => {
     const adapter = makeAdapter();
+    injectMessage(adapter);
+    adapter.pushRawUpdate({
+      type: 'message_event',
+      object: { user_id: 60638058, peer_id: 60638058, event_id: 'evt-d1', payload: '{"a":"ask_1","d":"go"}' },
+    });
+    const inbounds = await adapter.updates();
+    expect(inbounds).toHaveLength(2);
+    expect(inbounds[0].channel).toBe('vk');
+    expect(inbounds[0].msgId).toBe(42);
+    expect(inbounds[1].callbackData).toBe('a:ask_1:go');
+    // второй drain — буфер пуст (splice-семантика)
+    expect(await adapter.updates()).toHaveLength(0);
+  });
+
+  it('maps message_new updates to Inbound with replyToMsgId', async () => {
+    const adapter = makeAdapter();
+    injectMessage(adapter);
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     expect(inbounds[0].channel).toBe('vk');
@@ -377,26 +400,26 @@ describe('VkAdapter updates', () => {
   });
 
   it('ignores non-message_new updates', async () => {
-    mock.injectUpdate({ type: 'message_del', object: { message: { id: 99, peer_id: 12345 } } });
     const adapter = makeAdapter();
+    adapter.pushRawUpdate({ type: 'message_del', object: { message: { id: 99, peer_id: 12345 } } });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(0);
   });
 
   it('R7#1: message_new с peer_id === \'\' → апдейт пропускается (пустой peer_id невалиден)', async () => {
-    mock.injectUpdate({ type: 'message_new', object: { message: { peer_id: '', id: 42, text: 'пустой peer' } } });
-    injectMessage(); // валидный апдейт рядом — батч не должен ломаться
     const adapter = makeAdapter();
+    adapter.pushRawUpdate({ type: 'message_new', object: { message: { peer_id: '', id: 42, text: 'пустой peer' } } });
+    injectMessage(adapter); // валидный апдейт рядом — батч не должен ломаться
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1); // только валидный; апдейт с пустым peer_id отброшен
     expect(inbounds[0].msgId).toBe(42);
   });
 
   it('R6#1: message_new без msg.id → пропускается с warn, без фейкового id 0', async () => {
-    mock.injectUpdate({ type: 'message_new', object: { message: { peer_id: 12345, text: 'без id' } } });
-    injectMessage(); // валидный апдейт рядом — батч не должен ломаться
     const warnings: string[] = [];
     const adapter = makeAdapter({ warn: (l) => warnings.push(l) });
+    adapter.pushRawUpdate({ type: 'message_new', object: { message: { peer_id: 12345, text: 'без id' } } });
+    injectMessage(adapter); // валидный апдейт рядом — батч не должен ломаться
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1); // только валидный, апдейт без id отброшен
     expect(inbounds[0].text).toBe('ответ пользователя');
@@ -404,8 +427,8 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-23: message_new с payload {"a","d"} → callbackData в формате a:<askId>:<data>', async () => {
-    injectMessage({ payload: '{"a":"x","d":"y"}' });
     const adapter = makeAdapter();
+    injectMessage(adapter, { payload: '{"a":"x","d":"y"}' });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     expect(inbounds[0].callbackData).toBe('a:x:y');
@@ -414,8 +437,8 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-23: legacy-payload строка «a:x:y» → callbackData как есть', async () => {
-    injectMessage({ payload: 'a:x:y' });
     const adapter = makeAdapter();
+    injectMessage(adapter, { payload: 'a:x:y' });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     expect(inbounds[0].callbackData).toBe('a:x:y');
@@ -423,9 +446,9 @@ describe('VkAdapter updates', () => {
 
   it('task-23: невалидный payload → молча ignore (без callbackData, апдейт остаётся сообщением)', async () => {
     const warnings: string[] = [];
-    injectMessage({ payload: 'not-a-payload' });
-    injectMessage({ payload: '{"other":"x"}', id: 43 });
     const adapter = makeAdapter({ warn: (l) => warnings.push(l) });
+    injectMessage(adapter, { payload: 'not-a-payload' });
+    injectMessage(adapter, { payload: '{"other":"x"}', id: 43 });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(2);
     expect(inbounds.every((ib) => ib.callbackData === undefined)).toBe(true);
@@ -433,8 +456,11 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-23: message_event → Inbound.callbackData + eventId + peerId', async () => {
-    mock.eventUpdate({ payload: '{"a":"ask_1","d":"go"}', userId: 60638058, peerId: 60638058, eventId: 'evt-9' });
     const adapter = makeAdapter();
+    adapter.pushRawUpdate({
+      type: 'message_event',
+      object: { user_id: 60638058, peer_id: 60638058, event_id: 'evt-9', payload: '{"a":"ask_1","d":"go"}' },
+    });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     expect(inbounds[0].channel).toBe('vk');
@@ -446,14 +472,14 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-24/R16#6: message_event с невалидным payload → пропущен с warn (до peer-маппинга)', async () => {
-    const warns: string[] = [];
-    mock.eventUpdate({ payload: 'chужой payload' });
-    injectMessage(); // валидный апдейт рядом — батч не ломается
-    const adapter = makeAdapter({ warn: (l: string) => warns.push(l) });
+    const warnings: string[] = [];
+    const adapter = makeAdapter({ warn: (l) => warnings.push(l) });
+    adapter.pushRawUpdate({ type: 'message_event', object: { user_id: 1, peer_id: 1, event_id: 'e-bad', payload: 'чужой payload' } });
+    injectMessage(adapter); // валидный апдейт рядом — батч не ломается
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     expect(inbounds[0].msgId).toBe(42);
-    expect(warns.some((w) => w.includes('payload') && w.includes('message_event'))).toBe(true);
+    expect(warnings.some((w) => w.includes('payload') && w.includes('message_event'))).toBe(true);
   });
 
   it('task-23: answerEvent → messages.sendMessageEventAnswer со show_snackbar event_data', async () => {
@@ -470,12 +496,8 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-24/R16#3: message_callback — JSON-payload {a,d} → декодированный callbackData', async () => {
-    mock.injectUpdate({
-      type: 'message_callback',
-      event_id: 'evt-1',
-      object: { peer_id: 12345, payload: '{"a":"ask_9","d":"go"}' },
-    });
     const adapter = makeAdapter();
+    adapter.pushRawUpdate({ type: 'message_callback', event_id: 'evt-1', object: { peer_id: 12345, payload: '{"a":"ask_9","d":"go"}' } });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     expect(inbounds[0].callbackData).toBe('a:ask_9:go');
@@ -484,9 +506,9 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-24/R16#3: message_callback — legacy «a:x:y» проходит как есть; чужой payload → без callbackData', async () => {
-    mock.injectUpdate({ type: 'message_callback', event_id: 'e1', object: { peer_id: 1, payload: 'a:x:y' } });
-    mock.injectUpdate({ type: 'message_callback', event_id: 'e2', object: { peer_id: 2, payload: '{"button":"yes"}' } });
     const adapter = makeAdapter();
+    adapter.pushRawUpdate({ type: 'message_callback', event_id: 'e1', object: { peer_id: 1, payload: 'a:x:y' } });
+    adapter.pushRawUpdate({ type: 'message_callback', event_id: 'e2', object: { peer_id: 2, payload: '{"button":"yes"}' } });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(2);
     expect(inbounds[0].callbackData).toBe('a:x:y');
@@ -495,66 +517,52 @@ describe('VkAdapter updates', () => {
   });
 
   it('task-21: message_callback без id → пропущен с warn', async () => {
-    const warns: string[] = [];
-    const a = makeAdapter({ warn: (l: string) => warns.push(l) });
-    mock.injectUpdate({ type: 'message_callback', object: { peer_id: 12345, payload: 'x' } });
-    const inbounds = await a.updates();
-    expect(inbounds).toHaveLength(0);
-    expect(warns.some((w) => w.includes('message_callback'))).toBe(true);
-  });
-
-  it('failed:1 → refreshes ts and returns updates', async () => {
-    injectMessage();
-    mock.scenario('failed1', 1);
-    const adapter = makeAdapter();
-    const inbounds = await adapter.updates();
-    expect(inbounds).toHaveLength(1);
-  });
-
-  it('task-19: failed:3 → repeat poll с обновлённым ts и доставка апдейтов', async () => {
-    injectMessage();
-    mock.scenario('failed3', 1);
     const warnings: string[] = [];
     const adapter = makeAdapter({ warn: (l) => warnings.push(l) });
+    adapter.pushRawUpdate({ type: 'message_callback', object: { peer_id: 12345, payload: 'x' } });
     const inbounds = await adapter.updates();
-    expect(inbounds).toHaveLength(1);
-    expect(inbounds[0].msgId).toBe(42);
-    // явный warn через logger (task-19 §1)
-    expect(warnings.some((w) => w.includes('failed=3'))).toBe(true);
+    expect(inbounds).toHaveLength(0);
+    expect(warnings.some((w) => w.includes('message_callback'))).toBe(true);
   });
 
-  it('failed:2 → re-fetches server and returns updates', async () => {
-    injectMessage();
-    mock.scenario('failed2', 1);
+  it('task-41: ЛП-ПУТЬ через мок-сервер — vk-io поллинг (getLongPollServer→a_check) доставляет апдейты в drain', async () => {
+    // Инъекция в lp-очередь мока; updates() стартует реальный vk-io поллинг против мока:
+    // groups.getLongPollServer → server=/lp → a_check забирает очередь → буфер адаптера.
+    // Устойчивость к гонке: last in-flight lp-запрос транспорта ПРЕДЫДУЩЕГО теста (общий мок-сервер
+    // файла) может выгрести инъекцию себе перед первым a_check этого адаптера — ретрай до 3 попыток.
     const adapter = makeAdapter();
-    const inbounds = await adapter.updates();
-    expect(inbounds).toHaveLength(1);
-  });
+    try {
+      let inbounds: any[] = [];
+      for (let attempt = 0; attempt < 3 && inbounds.length === 0; attempt++) {
+        mock.injectUpdate({ type: 'message_new', object: { message: { id: 700, peer_id: 12345, text: 'из lp-очереди' } } });
+        mock.injectUpdate({
+          type: 'message_event',
+          object: { user_id: 60638058, peer_id: 60638058, event_id: 'evt-lp', payload: '{"a":"ask_lp","d":"x"}' },
+        });
+        // даём a_check-циклу адаптера забрать очередь до drain (после первого grace-окна
+        // updates() не ждёт — семантика «drain как есть», как у поллера демона).
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        inbounds = await adapter.updates();
+      }
+      expect(inbounds).toHaveLength(2);
+      expect(inbounds[0].msgId).toBe(700);
+      expect(inbounds[1].callbackData).toBe('a:ask_lp:x');
+      expect(inbounds[1].eventId).toBe('evt-lp');
+    } finally {
+      adapter.stop();
+    }
+  }, 15_000);
 
-  it('drops a connection and recovers', async () => {
-    injectMessage();
-    mock.scenario('drop', 1);
+  it('task-41: stop() → updates() отдаёт пустой батч и не блокируется (graceful shutdown)', async () => {
     const adapter = makeAdapter();
-    const inbounds = await adapter.updates();
-    expect(inbounds).toHaveLength(1);
-  });
-
-  it('backs off between drop retries (injected sleep records waits)', async () => {
-    injectMessage();
-    mock.scenario('drop', 2); // two drops → at least one backoff sleep before success
-    const waits: number[] = [];
-    const fakeSleep = async (ms: number) => { waits.push(ms); };
-    const adapter = makeAdapter({ sleep: fakeSleep, backoffBaseMs: 5 });
-    const inbounds = await adapter.updates();
-    expect(inbounds).toHaveLength(1);
-    expect(waits.length).toBeGreaterThanOrEqual(1);
-    expect(waits[0]).toBeGreaterThanOrEqual(5);
+    adapter.stop();
+    expect(await adapter.updates()).toEqual([]);
   });
 
   it('filters updates from non-allowlisted peers and warns via injected logger', async () => {
-    injectMessage({ peer_id: 99999 });
     const warnings: string[] = [];
     const adapter = makeAdapter({ allowedPeerIds: [12345], warn: (l) => warnings.push(l) });
+    injectMessage(adapter, { peer_id: 99999 });
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(0);
     expect(warnings.some((w) => w.includes('99999'))).toBe(true);
@@ -670,31 +678,20 @@ describe('Task-26 VkAdapter.markRead — messages.markAsRead (live-форма co
     expect(log[0].api_version).toBe('5.199');
   });
 
-  it('form-urlencoded параметры: peer_id + v=5.199 + access_token в body', async () => {
-    let capturedBody: URLSearchParams | null = null;
-    let capturedUrl = '';
-    const adapter = makeAdapter({
-      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
-        capturedUrl = String(url);
-        capturedBody = init?.body instanceof URLSearchParams ? init.body : new URLSearchParams(String(init?.body ?? ''));
-        return new Response(JSON.stringify({ response: 1 }), { status: 200, headers: { 'content-type': 'application/json' } });
-      }) as typeof fetch,
-    });
+  it('task-41: параметры уходят form-body vk-io: peer_id + v=5.199 + access_token (мок их парсит)', async () => {
+    const adapter = makeAdapter();
     await adapter.markRead('-2000000009');
-    expect(capturedUrl).toBe(`${mock.baseUrl}/method/messages.markAsRead`);
-    expect(String(capturedBody?.get('peer_id'))).toBe('-2000000009');
-    expect(capturedBody?.get('v')).toBe('5.199');
-    expect(capturedBody?.get('access_token')).toBe('test-token');
+    const log = mock.logEntries();
+    expect(log).toHaveLength(1);
+    expect(String(log[0].peer_id)).toBe('-2000000009');
+    expect(log[0].api_version).toBe('5.199');
+    expect(log[0].access_token).toBe('test-token');
   });
 
   it('ошибка VK (error_code 15) → propagate как VALIDATION (daemon логирует warn и продолжает)', async () => {
-    const adapter = makeAdapter({
-      fetchImpl: (async () =>
-        new Response(
-          JSON.stringify({ error: { error_code: 15, error_msg: 'Access denied' } }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        )) as typeof fetch,
-    });
+    // обёрнутая форма {error:{…}} → vk-io реджектит APIError{code:15} → mapError адаптера
+    mock.markReadError = true;
+    const adapter = makeAdapter();
     await expect(adapter.markRead(60638058)).rejects.toThrow(/VK/i);
   });
 });
@@ -730,10 +727,10 @@ describe('VkAdapter — task-27 recipients (per-call override + captureIds)', ()
   });
 
   it('captureIds: апдейт из чужого peer → onUnknownPeer(peerId, text), апдейт отброшен', async () => {
-    injectMessage({ id: 90, peer_id: 999, text: 'кандидат пишет' });
-    injectMessage({ id: 91, peer_id: 12345, text: 'свой' });
     const captured: Array<{ peerId: string | number; text?: string }> = [];
     const adapter = makeAdapter({ allowedPeerIds: [12345], onUnknownPeer: (p, t) => captured.push({ peerId: p, text: t }) });
+    injectMessage(adapter, { id: 90, peer_id: 999, text: 'кандидат пишет' });
+    injectMessage(adapter, { id: 91, peer_id: 12345, text: 'свой' });
     const inbound = await adapter.updates();
     expect(inbound.map((i) => i.chatId)).toEqual(['12345']);
     expect(captured).toEqual([{ peerId: '999', text: 'кандидат пишет' }]);
@@ -742,7 +739,8 @@ describe('VkAdapter — task-27 recipients (per-call override + captureIds)', ()
 
 describe('Task-37: forwarded messages (vk fwd_messages)', () => {
   it('live-кейс 16975: fwd-only фото → ↪️-текст + media[] (макс. ширина) + forwarded/forwardFrom', async () => {
-    injectMessage({
+    const adapter = makeAdapter();
+    injectMessage(adapter, {
       id: 16975,
       text: '',
       attachments: [],
@@ -751,7 +749,6 @@ describe('Task-37: forwarded messages (vk fwd_messages)', () => {
         { date: 1766540000, from_id: 555, text: 'Что тут', attachments: [mock.photoAttachment()] },
       ],
     });
-    const adapter = makeAdapter();
     const inbounds = await adapter.updates();
     expect(inbounds).toHaveLength(1);
     // Пустой верхний text + непустые fwd → текст = собранный ↪️-контент (не пустая строка)
@@ -764,12 +761,12 @@ describe('Task-37: forwarded messages (vk fwd_messages)', () => {
   });
 
   it('гибрид «переслал с подписью»: свой text сохраняется; вложения top-level + fwd собраны', async () => {
-    injectMessage({
+    const adapter = makeAdapter();
+    injectMessage(adapter, {
       text: 'моя подпись',
       attachments: [mock.photoAttachment()],
       fwd_messages: [{ from_id: 5, text: '', attachments: [mock.photoAttachment()] }],
     });
-    const adapter = makeAdapter();
     const inbounds = await adapter.updates();
     expect(inbounds[0].text).toBe('моя подпись'); // верхний text не подменяется ↪️-контентом
     expect(inbounds[0].media).toHaveLength(2); // разные photo id → оба вложения
@@ -778,19 +775,20 @@ describe('Task-37: forwarded messages (vk fwd_messages)', () => {
 
   it('dedupe: одно и то же фото (identical id) top-level и внутри fwd → одно вложение', async () => {
     const samePhoto = mock.photoAttachment();
-    injectMessage({
+    const adapter = makeAdapter();
+    injectMessage(adapter, {
       text: '',
       attachments: [samePhoto],
       fwd_messages: [{ from_id: 5, text: 'то же фото', attachments: [samePhoto] }],
     });
-    const adapter = makeAdapter();
     const inbounds = await adapter.updates();
     expect(inbounds[0].media).toHaveLength(1);
     expect(inbounds[0].text).toBe('↪️ то же фото');
   });
 
   it('несколько fwd_messages подряд → ↪️-строки через перевод строки', async () => {
-    injectMessage({
+    const adapter = makeAdapter();
+    injectMessage(adapter, {
       text: '',
       attachments: [],
       fwd_messages: [
@@ -799,19 +797,18 @@ describe('Task-37: forwarded messages (vk fwd_messages)', () => {
         { from_id: 3 }, // без текста — не добавляет строку
       ],
     });
-    const adapter = makeAdapter();
     const inbounds = await adapter.updates();
     expect(inbounds[0].text).toBe('↪️ первое\n↪️ второе');
     expect(inbounds[0].forwardFrom).toBe(1);
   });
 
   it('fwd с doc → media[] document (ownerId/docId) как у обычных входящих', async () => {
-    injectMessage({
+    const adapter = makeAdapter();
+    injectMessage(adapter, {
       text: '',
       attachments: [],
       fwd_messages: [{ from_id: 5, text: 'файл', attachments: [mock.docAttachment()] }],
     });
-    const adapter = makeAdapter();
     const inbounds = await adapter.updates();
     expect(inbounds[0].media).toHaveLength(1);
     expect(inbounds[0].media![0]!.kind).toBe('document');
@@ -820,16 +817,16 @@ describe('Task-37: forwarded messages (vk fwd_messages)', () => {
   });
 
   it('payload внутри форварда → callbackData декодирован как обычно', async () => {
-    injectMessage({ text: 'клик', fwd_messages: [{ from_id: 5, payload: '{"a":"x","d":"y"}' }] });
     const adapter = makeAdapter();
+    injectMessage(adapter, { text: 'клик', fwd_messages: [{ from_id: 5, payload: '{"a":"x","d":"y"}' }] });
     const inbounds = await adapter.updates();
     expect(inbounds[0].callbackData).toBe('a:x:y');
     expect(inbounds[0].forwarded).toBe(true);
   });
 
   it('обычное сообщение без fwd_messages → forwarded не выставлен', async () => {
-    injectMessage();
     const adapter = makeAdapter();
+    injectMessage(adapter);
     const inbounds = await adapter.updates();
     expect(inbounds[0].forwarded).toBeUndefined();
     expect(inbounds[0].forwardFrom).toBeUndefined();

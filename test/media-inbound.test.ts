@@ -146,7 +146,8 @@ describe('A: VK mapUpdate — attachments[] медиа', () => {
       warn: (l) => warns.push(l),
       log: () => {},
     });
-    vk.injectUpdate({
+    // Task-41: инъекция через шов буфера адаптера (без фонового lp-поллинга против мока).
+    adapter.pushRawUpdate({
       group_id: 12345,
       type: 'message_new',
       object: {
@@ -189,7 +190,8 @@ describe('A: VK mapUpdate — attachments[] медиа', () => {
       warn: (l) => warns.push(l),
       log: () => {},
     });
-    vk.injectUpdate({
+    // Task-41: инъекция через шов буфера адаптера (без фонового lp-поллинга против мока).
+    adapter.pushRawUpdate({
       group_id: 12345,
       type: 'message_new',
       object: {
