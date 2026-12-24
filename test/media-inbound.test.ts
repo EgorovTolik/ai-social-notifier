@@ -19,7 +19,7 @@ import { ChainRegistry } from '../src/core/chain.js';
 import { SessionRegistry } from '../src/core/session.js';
 import { HistoryStore, taskSlug } from '../src/core/history.js';
 import { validateConfig } from '../src/config.js';
-import { processInbound, type InboundContext } from '../src/daemon.js';
+import { downloadInboundMedia, processInbound, type InboundContext } from '../src/daemon.js';
 import { handleTgCheck, type ToolsDeps, type Wake } from '../src/mcp/tools.js';
 
 const CHAT = -1001234567890;
@@ -495,6 +495,31 @@ describe('C: processInbound — media в user-записи истории + wake
     const ctx: InboundContext = { deps, warnedNoShortId: new Set(), log: () => {}, warn: (l) => warns.push(l) };
     await processInbound(ctx, { channel: 'telegram', chatId: CHAT, msgId: 62, media: [{ kind: 'photo', fileId: 'z' }] });
     expect(warns.some((w) => w.includes('хранилище downloads недоступно'))).toBe(true);
+  });
+
+  it('R25#4: бюджет — медленный адаптер не укладывается → refs урезаны + warn «бюджет», безthrow', async () => {
+    deps.adapters.set('telegram', {
+      ...stubTgAdapter(),
+      getFileRef: async (fileId: string) => {
+        await new Promise((r) => setTimeout(r, 40)); // медленнее бюджета 10мс
+        return { filePath: `photos/${fileId}.jpg` };
+      },
+    } as any);
+    const inbound: Inbound = {
+      channel: 'telegram',
+      chatId: CHAT,
+      msgId: 70,
+      media: [
+        { kind: 'photo', fileId: 'ph-budget-1' },
+        { kind: 'photo', fileId: 'ph-budget-2' },
+        { kind: 'photo', fileId: 'ph-budget-3' },
+      ],
+    };
+    const started = Date.now();
+    const refs = await downloadInboundMedia(makeCtx(), inbound, 'agent-m-budget', 10);
+    expect(Date.now() - started).toBeLessThan(2_000); // не ждём 3×40мс+ хвосты
+    expect(refs === undefined || refs.length < 3).toBe(true);
+    expect(warns.some((w) => w.includes('бюджет'))).toBe(true);
   });
 });
 

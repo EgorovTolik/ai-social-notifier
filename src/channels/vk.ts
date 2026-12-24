@@ -484,7 +484,9 @@ export class VkAdapter implements ChannelAdapter {
       attachmentFailures = attResult.failures;
       if (attResult.lastSent !== undefined) {
         head = attResult.lastSent;
-        mediaAnchor = attResult.lastSent; // R24#1: медиа-якорь — ТОЛЬКО если текстового не было
+        // R26#3: mediaAnchor пишется ВСЕГДА при успешном медиа, но msgId результата берёт
+        // textAnchor ?? mediaAnchor — т.е. якорь «срабатывает» только когда текстового не было.
+        mediaAnchor = attResult.lastSent;
       }
     }
     return {

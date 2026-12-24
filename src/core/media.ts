@@ -73,7 +73,7 @@ export function sanitizeMediaName(name: string | undefined, mime?: string, kind?
 }
 
 /** Ключ dedupe в seen.json: TG file_id / VK ownerId_docId / VK photo url-hash. */
-export function mediaDedupeKey(channel: string, item: InboundMedia): string {
+export function mediaDedupeKey(channel: string, item: InboundMedia, idx?: number): string {
   if (channel === 'telegram' && item.fileId !== undefined) return `tg:${item.fileId}`;
   if (channel === 'vk') {
     if (item.kind === 'photo' && item.url !== undefined) {
@@ -81,8 +81,10 @@ export function mediaDedupeKey(channel: string, item: InboundMedia): string {
     }
     if (item.ownerId !== undefined && item.docId !== undefined) return `vk:doc:${item.ownerId}_${item.docId}`;
   }
-  // fallback: kind+fileId/url — детерминированный ключ
-  const raw = `${channel}:${item.kind}:${item.fileId ?? item.url ?? `${item.ownerId}_${item.docId}`}`;
+  // R25#5: fallback — к itemId добавляем индекс элемента в апдейте: разные медиа БЕЗ id
+  // (ни fileId/url/owner_doc) в одной пачке больше не коллизируют в один seen-ключ.
+  // Индекс стабилен для повторных апдейтов того же сообщения → dedupe по-прежнему работает.
+  const raw = `${channel}:${item.kind}:${item.fileId ?? item.url ?? `${item.ownerId}_${item.docId}`}#${idx ?? 0}`;
   return createHash('sha1').update(raw).digest('hex').slice(0, 24);
 }
 
@@ -180,11 +182,12 @@ export class MediaStore {
    * Возвращает MediaRef для HistoryEntry.media[].
    */
   async store(
-    ctx: { sessionKey: string; channel: string; msgId: string | number; item: InboundMedia },
+    ctx: { sessionKey: string; channel: string; msgId: string | number; item: InboundMedia; idx?: number },
     ops: MediaFetchOps,
   ): Promise<MediaRef> {
     const { sessionKey, channel, msgId, item } = ctx;
-    const key = mediaDedupeKey(channel, item);
+    // R25#5: idx — позиция элемента в inbound.media (fallback-ключ без id).
+    const key = mediaDedupeKey(channel, item, ctx.idx);
     const seen = this.loadSeen();
     const sourceRef =
       channel === 'telegram' ? (item.fileId ?? `msg:${msgId}`)
@@ -399,7 +402,8 @@ export class MediaStore {
       if (seenChanged) this.saveSeen(seen);
       this.seenCache = undefined;
     }
-    this.warn(`media TTL sweep (${ttlDays}д): удалено файлов — ${removed}`);
+    // R25#6: warn только когда что-то реально удалено — на каждом старте «удалено — 0» был шумом.
+    if (removed > 0) this.warn(`media TTL sweep (${ttlDays}д): удалено файлов — ${removed}`);
     return removed;
   }
 }

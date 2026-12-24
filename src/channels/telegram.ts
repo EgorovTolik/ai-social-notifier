@@ -465,7 +465,10 @@ export class TelegramAdapter implements ChannelAdapter {
     // цепочку — уходят в attachmentFailures (failures[] на стороне tools).
     let attachmentResult: { lastMsgId?: string | number; mediaMsgIds: Array<string | number>; failures: string[] } | undefined;
     if (hasAttachments) {
-      attachmentResult = await this.sendAttachments(envelope.attachments!, target, lastMsgId, shortId, envelope.sessionKey, envelope.recipient);
+      // R26#3: attachments-only (text-чанков не было) — lastMsgId undefined, а первое
+      // вложение должно цепочиться на chain-head (seed replyTo), иначе медиа-пачка
+      // «осиротевает» вне ветки.
+      attachmentResult = await this.sendAttachments(envelope.attachments!, target, lastMsgId ?? replyTo, shortId, envelope.sessionKey, envelope.recipient);
     }
     // msgId результата: id ТЕКстового пути, если он был (якорь recordPublication/ask-матчинга
     // — reply на текстовое сообщение закрывает ask); без текста — последнее медиа-сообщение.

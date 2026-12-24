@@ -151,10 +151,18 @@ export interface InboundContext {
  * Операции канала берутся у адаптера (getFileRef/downloadFile/resolveDocUrl); ошибки каждого
  * элемента гасятся в meta-only ref внутри MediaStore.store.
  */
-async function downloadInboundMedia(
+/** R25#4: общий бюджет скачивания входящих медиа на один апдейт (мс): N элементов ×
+ *  per-item fetch-timeout раньше блокировали wake/history на десятки секунд.
+ *  Не уложившийся элемент и остаток пачки → meta-only (warn), inbox/wake не ждут. */
+export const MEDIA_DOWNLOAD_BUDGET_MS = 25_000;
+
+const BUDGET_TIMEOUT = Symbol('media-download-budget');
+
+export async function downloadInboundMedia(
   ctx: InboundContext,
   inbound: Inbound,
   sessionKey: string,
+  budgetMs: number = MEDIA_DOWNLOAD_BUDGET_MS,
 ): Promise<MediaRef[] | undefined> {
   if (!inbound.media?.length) return undefined;
   if (ctx.media === undefined) {
@@ -169,11 +177,41 @@ async function downloadInboundMedia(
     fetchBuffer: defaultFetchBuffer,
   };
   const refs: MediaRef[] = [];
-  for (const item of inbound.media) {
+  const deadline = Date.now() + Math.max(0, budgetMs);
+  for (let i = 0; i < inbound.media.length; i++) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) {
+      ctx.warn(`media (${inbound.channel}): бюджет ${budgetMs}мс исчерпан на ${i}/${inbound.media.length} элементов — остаток meta-only`);
+      break;
+    }
+    // R25#5: idx — позиция элемента для fallback dedupe-ключа.
+    const item = inbound.media[i];
+    if (item === undefined) break;
+    const storePromise = ctx.media.store(
+      { sessionKey, channel: inbound.channel, msgId: inbound.msgId, item, idx: i },
+      ops,
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      refs.push(await ctx.media.store({ sessionKey, channel: inbound.channel, msgId: inbound.msgId, item }, ops));
+      const ref = await Promise.race([
+        storePromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(BUDGET_TIMEOUT), remainingMs);
+          timer.unref?.();
+        }),
+      ]);
+      refs.push(ref);
     } catch (err) {
+      if (err === BUDGET_TIMEOUT) {
+        // store продолжает дописываться в фоне (meta/seen) — результат гонки не важен;
+        // unhandled-rejection глушим, чтобы фоновое завершение не роняло процесс.
+        storePromise.catch(() => {});
+        ctx.warn(`media (${inbound.channel}/${item.kind}): элемент ${i + 1}/${inbound.media.length} не уложился в бюджет ${remainingMs}мс — meta-only, остаток пропущен`);
+        break;
+      }
       ctx.warn(`media (${inbound.channel}/${item.kind}): ${err instanceof Error ? err.message : String(err)} — meta-only`);
+    } finally {
+      clearTimeout(timer);
     }
   }
   return refs.length > 0 ? refs : undefined;
@@ -320,20 +358,29 @@ async function hideTgAskButtons(ctx: InboundContext, ask: AskRecord): Promise<vo
   const seen = new Set<string>();
   const targets: Array<{ chatId: string | number; msgId: string | number }> = [];
   const push = (chatId: string | number | undefined, msgId: string | number): void => {
-    const key = String(msgId);
-    if (seen.has(key)) return;
-    seen.add(key);
     // recipient публикации → default-chat конфига → warn+пропуск (адрес unknown — не угадываем).
     const resolved = chatId ?? defChat;
-    if (resolved !== undefined) targets.push({ chatId: resolved, msgId });
-    else ctx.warn(`hide-buttons: ask ${ask.askId} msg ${key} без recipient/chatId — пропуск`);
+    if (resolved === undefined) {
+      ctx.warn(`hide-buttons: ask ${ask.askId} msg ${msgId} без recipient/chatId — пропуск`);
+      return;
+    }
+    // R25/«дедуп по chatId»: ключ = chatId:msgId — TG message_id уникальны ВНУТРИ чата,
+    // а dual/multi-recipient публикация может дать одинаковые числовые id в разных чатах.
+    const key = `${resolved}:${msgId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push({ chatId: resolved, msgId });
   };
   for (const pub of ask.publishedMsgIds ?? []) {
     if (pub.channel === 'telegram') push(pub.recipient, pub.msgId);
   }
-  // Legacy-asks (до publishedMsgIds): channelMsgIds.telegram.
-  const legacy = ask.channelMsgIds['telegram'];
-  if (legacy !== undefined) push(defChat, legacy);
+  // Legacy-asks (до publishedMsgIds): channelMsgIds.telegram. Когда publishedMsgIds ЕСТЬ —
+  // legacy-ветку пропускаем: recordPublication дублирует channelMsgIds[last]=msgId, и
+  // повторный push с defChat дал бы лишний edit того же msgId в чужой чат.
+  if ((ask.publishedMsgIds?.length ?? 0) === 0) {
+    const legacy = ask.channelMsgIds['telegram'];
+    if (legacy !== undefined) push(defChat, legacy);
+  }
   for (const t of targets) {
     try {
       await adapter.editMessageReplyMarkup(t.chatId, t.msgId);
